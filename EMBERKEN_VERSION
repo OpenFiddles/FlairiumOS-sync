@@ -1,0 +1,29 @@
+# Pinned EmberKen kernel for FlairiumOS images. Never float on "latest".
+#
+# Alyshia, 2026-12-12: drop the Alpine kernel once EmberKen gets through.
+# The image build fetches exactly this GitHub Release of EmberKen
+# (scripts/fetch-emberken.sh), verifies every asset against the
+# release's SHA256SUMS, and installs it as the only kernel
+# (/boot/vmlinuz-ember). If this release does not exist yet, the build
+# fails loudly -- there is no silent fallback to Alpine's linux-lts.
+#
+# Bump procedure: wait for the EmberKen Actions build + Release, set
+# EMBERKEN_RELEASE_TAG / EMBERKEN_COMMIT to that build, then fill
+# EMBERKEN_SHA256SUMS_SHA256 with the sha256 of the release's
+# SHA256SUMS file (sha256sum SHA256SUMS) so the checksums themselves
+# are pinned too, not just self-consistent. Empty = not yet pinned;
+# the fetch script enforces it as soon as it is set.
+#
+# 2026-12-12 (issue #28): the old pin ember-6.12.121-a2c3c6e was never
+# published. ember-6.12.121-852019c is the release that exists: Actions
+# built it from EmberKen commit 852019c (same kernel source as a2c3c6e;
+# those commits only change the CI workflow -- strip the modules, and
+# stop scripts/setlocalversion adding "+" to the release string, which
+# the image gate refused). fetch-emberken.sh downloaded all four
+# assets, sha256sum -c passed, and this pin carries the SHA256SUMS hash.
+EMBERKEN_VERSION=6.12.121
+EMBERKEN_LOCALVERSION=-flarium-ember
+EMBERKEN_COMMIT=852019c0dcbd99fd5d85356e62d44ab33d91b1c2
+EMBERKEN_RELEASE_TAG=ember-6.12.121-852019c
+EMBERKEN_REPO=OpenFiddles/EmberKen
+EMBERKEN_SHA256SUMS_SHA256=181e6c3dd8e6e6a775fb124644aec8a91625467cbc8159b2c6d64e8cc94247a3

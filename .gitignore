@@ -1,0 +1,27 @@
+# Flarium build state, downloads and host toolchain.
+# Everything here is reproducible: ./scripts/setup-host.sh + ./build.sh.
+.build/
+cache/
+dist/
+run/
+toolchain/
+third_party/
+.venv/
+*.part
+__pycache__/
+*.pyc
+
+# The built Plasma rootfs (scripts/kde-rootfs.sh), same policy as cache/dist.
+base/
+
+# The screenshots `flarium smoke` takes of the guest, and the boot menu shots
+# taken the same way. The logs beside them are kept.
+artifacts/flarium-smoke.png
+artifacts/flarium-smoke-bios.png
+artifacts/flarium-boot-menu.png
+artifacts/flarium-boot-menu-safe.png
+artifacts/grub-theme-bg.png
+
+# Secure Boot private keys: NEVER commit (docs/secure-boot.md).
+*.key
+*flarium-mok*.pem

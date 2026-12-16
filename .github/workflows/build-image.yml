@@ -1,0 +1,297 @@
+# FlariumOS on GitHub Actions: checks, then the real disk image.
+#
+# The source of truth is GitLab (openfiddles/FlairiumOS); GitHub
+# (OpenFiddles/FlairiumOS) is a push mirror, so this workflow runs on the
+# mirror a few minutes after a push to GitLab main. It can also be started
+# by hand: GitHub repo -> Actions -> "Build FlariumOS image" -> Run workflow.
+# Pushing a tag like v0.1.0 additionally publishes the image, the hybrid
+# ISO and SHA256SUMS as GitHub Release assets.
+#
+# The image is the same one ./flarium image builds locally: GPT disk, GRUB
+# for BIOS + UEFI, ext4 root with the Plasma rootfs and the EmberKen
+# kernel pinned in EMBERKEN_VERSION (no kernel is compiled here; the
+# pinned EmberKen Release is fetched and checksum-verified). Alpine's
+# prebuilt linux-lts is dropped (Alyshia, 2026-12-12): if the pinned
+# EmberKen release does not exist, this workflow fails loudly at the
+# fetch step -- it never falls back to the Alpine kernel. The build
+# scripts need no
+# root and no loop devices -- mke2fs -d, mtools and unshare -r do it all in
+# userspace -- which is why a stock GitHub runner can do the whole thing.
+
+name: Build FlariumOS image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# One build per ref; a newer push to main supersedes the older build.
+# Tag builds are never cancelled mid-release.
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Checks (shellcheck, syntax, AirCake tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install check tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends shellcheck python3
+          shellcheck --version | sed -n '2p'
+          python3 --version
+
+      # Same script GitLab CI runs: shellcheck, bash -n / sh -n,
+      # py_compile, sources.lock format.
+      - name: scripts/ci-check.sh
+        run: bash scripts/ci-check.sh
+
+      - name: AirCake test suite
+        run: python3 scripts/test-aircake.py
+
+  build-image:
+    name: Build disk image (EmberKen kernel)
+    # No needs: check -- a lint failure must not skip the image artifact.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        # Rootfs (~3.2 GiB) + staged copy + image (~3.7 GiB) + .xz needs
+        # roughly 12 GiB. Stock runners have enough, but the preinstalled
+        # Android/.NET SDKs are dead weight; dropping them is cheap insurance.
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install host build tools
+        # e2fsprogs: mke2fs/e2fsck for the ext4 root. kmod: modprobe/depmod
+        # for the initramfs module closure. GRUB + FAT tools are NOT apt
+        # packages here: scripts/setup-disk-tools.sh unpacks them into
+        # ./toolchain/disk, the layout scripts/disk-image.sh expects.
+        run: |
+          sudo apt-get update -qq
+          # qemu-system-x86 is for the release ISO boot proof at the end of
+          # the job (./flarium smoke --iso). OVMF comes from
+          # scripts/setup-disk-tools.sh with the GRUB .debs.
+          sudo apt-get install -y -qq --no-install-recommends \
+            e2fsprogs kmod xz-utils file curl ca-certificates sbsigntool shim-signed mokutil openssl \
+            qemu-system-x86
+          mke2fs -V 2>&1 | head -1
+          modprobe --version | head -1
+
+      - name: Allow unprivileged user namespaces
+        # kde-rootfs.sh (apk in a chroot) and disk-image.sh (root-owned
+        # ext4) both rely on `unshare -r`. Ubuntu 24.04's AppArmor policy
+        # blocks unprivileged user namespaces by default; lift it for this
+        # throwaway runner.
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          unshare -rm sh -c 'echo "unshare -rm: uid $(id -u), ok"'
+
+      - name: Cache pinned downloads
+        # Alpine minirootfs, static BusyBox, netboot kernel and the GRUB
+        # .debs. All hash-pinned in sources.lock / version-pinned by the
+        # fetch scripts, so a cache hit cannot smuggle in different bits.
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: flarium-cache-${{ hashFiles('sources.lock', 'EMBERKEN_VERSION', 'scripts/fetch-sources.sh', 'scripts/fetch-emberken.sh', 'scripts/setup-disk-tools.sh', 'scripts/kde-rootfs.sh') }}
+          restore-keys: |
+            flarium-cache-
+
+      - name: Fetch pinned sources (BusyBox for the initramfs)
+        run: |
+          ./detect-arch.sh
+          ./scripts/fetch-sources.sh
+
+      - name: "Fetch pinned EmberKen kernel (gate: no Alpine fallback)"
+        # Fails loudly until the pinned EmberKen Release exists. This is
+        # deliberately before the rootfs build so a missing kernel stops
+        # the job in seconds, not after a 3 GiB rootfs.
+        run: ./scripts/fetch-emberken.sh
+
+      - name: Build small installer rootfs (setup downloads everything)
+        # base: Alpine 3.22 minirootfs. packages: Plasma 6, apps, Plymouth,
+        # Xorg, kmod. No linux-lts: EmberKen is the only kernel.
+        run: FLARIUM_ROOTFS_DIR="$PWD/base/small-rootfs" ./scripts/kde-rootfs.sh base small
+
+      - name: Install EmberKen as the only kernel (/boot/vmlinuz-ember)
+        run: |
+          . ./EMBERKEN_VERSION
+          ./scripts/install-flarium-kernel.sh \
+            --artifact "cache/emberken/$EMBERKEN_RELEASE_TAG" --rootfs base/small-rootfs
+          test -s base/small-rootfs/boot/vmlinuz-ember
+          test ! -e base/small-rootfs/boot/vmlinuz-lts
+          test ! -e base/small-rootfs/usr/bin/firefox
+          test ! -e base/small-rootfs/usr/bin/plasmashell
+          test -x base/small-rootfs/usr/bin/cage
+          test -x base/small-rootfs/usr/lib/qt6/bin/qml
+          du -sh base/small-rootfs
+
+      - name: Host disk tools (GRUB BIOS+UEFI, FAT, mtools)
+        run: bash scripts/setup-disk-tools.sh
+
+      - name: "Secure Boot signing setup (optional, secrets-gated)"
+        # Placeholders: with no FLARIUM_MOK_* secrets this is a no-op and
+        # the image is unsigned (documented fallback). With them, the MOK
+        # key/cert are decoded into runner temp and disk-image.sh builds
+        # the shim -> signed Flybuc -> signed EmberKen chain. No keys in
+        # the repo, ever. docs/secure-boot.md
+        env:
+          FLARIUM_MOK_KEY_B64: ${{ secrets.FLARIUM_MOK_KEY_B64 }}
+          FLARIUM_MOK_CERT_B64: ${{ secrets.FLARIUM_MOK_CERT_B64 }}
+        run: bash scripts/secure-boot-ci.sh
+
+      - name: Build disk image
+        run: |
+          mkdir -p dist
+          set -o pipefail
+          if ! FLARIUM_VARIANT=small FLARIUM_ROOTFS_DIR="$PWD/base/small-rootfs" ./flarium image 2>&1 | tee dist/build.log; then
+            echo "::error::disk-image failed: $(tail -5 dist/build.log | tr '\n' ' ')"
+            exit 1
+          fi
+          ls -lh dist/flarium-disk.img
+
+      - name: Upload build log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flariumos-build-log-${{ github.sha }}
+          path: dist/build.log
+          if-no-files-found: warn
+
+      - name: Verify image structure
+        # Reads the image back as data: GPT, partitions, both GRUBs, EFI
+        # loader, kernel + initramfs on the ext4 root. A FAIL fails the job
+        # before anything is uploaded.
+        run: ./flarium check-image dist/flarium-disk.img
+
+      - name: Package plain ISO and checksum
+        # Even if verify failed: a built image must still become a
+        # downloadable artifact for diagnosis, never silently skipped.
+        # Alyshia, 2026-12-12: plain .iso only, no .xz/.gz wrapping.
+        # The release artifact is the raw hybrid ISO + SHA256SUMS.
+        if: ${{ !cancelled() && hashFiles('dist/flarium-disk.img') != '' }}
+        id: package
+        run: |
+          version=$(sed -n 's/^ID=//p' VERSION)
+          name="flariumos-${version}-ember-small-${GITHUB_SHA::7}"
+          mkdir -p dist/release
+          bash scripts/make-iso.sh dist/flarium-disk.img "dist/release/${name}.iso"
+          (cd dist/release && sha256sum "${name}.iso" > SHA256SUMS)
+          cat dist/release/SHA256SUMS
+          iso_bytes=$(stat -c%s "dist/release/${name}.iso")
+          echo "plain ISO bytes: $iso_bytes"
+          test "$iso_bytes" -lt 2147483648
+          ls -lh dist/release/
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      - name: Boot the release ISO
+        # The file people download is the .iso, so the .iso is what gets
+        # booted: QEMU with OVMF, attached as a CD-ROM, with the guest's own
+        # report as the pass rule. This is the SMALL installer ISO (no
+        # Plasma baked in; setup downloads it), so the pass rule is the
+        # installer profile: splash -> cage session -> wizard window ->
+        # drawn screen. The full-desktop markers can never appear here.
+        # Issue #30.
+        # No /dev/kvm on the runner, so QEMU uses TCG and the boot is slow:
+        # the timeout is raised for that.
+        if: ${{ !cancelled() && hashFiles('dist/release/*.iso') != '' }}
+        run: |
+          iso=$(ls dist/release/*.iso | head -1)
+          set -o pipefail
+          if ! ./flarium smoke --iso="$iso" --profile installer --timeout 1500 2>&1 | tee /tmp/smoke-out.txt; then
+            # Surface the guest serial log in the run annotations: an exit
+            # code alone cannot be diagnosed from outside the runner.
+            python3 -c "import pathlib; t=pathlib.Path('artifacts/flarium-smoke-installer-iso.log').read_text(errors='replace').splitlines()[-20:]; e='%0A'.join(t).replace('%','%25',1); print('::error::boot smoke failed; guest log last 20 lines:%0A'+'%0A'.join(x.replace('%','%25') for x in t))"
+            exit 1
+          fi
+
+      - name: Upload boot smoke evidence
+        # The guest serial log + screenshot, pass or fail: a boot failure
+        # must be diagnosable from the run, not just an exit code.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flariumos-boot-smoke-${{ github.sha }}
+          if-no-files-found: warn
+          path: |
+            artifacts/flarium-smoke-installer-iso.log
+            artifacts/flarium-smoke-installer-iso.png
+          retention-days: 14
+
+      - name: Upload image artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flariumos-ember-${{ github.sha }}
+          if-no-files-found: warn
+          path: |
+            dist/release/*.iso
+            dist/release/SHA256SUMS
+          retention-days: 14
+          compression-level: 0 # plain .iso, stored as-is
+
+  release:
+    name: Publish GitHub Release
+    # Only on v* tags. The image job above is the same build main gets;
+    # this job just attaches its artifact to a Release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+
+      - name: Create release with image attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist/release/
+          notes="Bootable FlariumOS Ember SMALL installer (GPT, Flybuc/GRUB BIOS+UEFI, cage setup, EmberKen kernel). Setup downloads the desktop, apps and runtimes during install -- network required, nothing big baked in.
+
+          One download: a plain hybrid .iso (no decompression needed).
+          Burn it, boot it as a VM CD, or write it to a USB stick (2 GB+):
+
+              sudo dd if=flariumos-*.iso of=/dev/sdX bs=4M status=progress conv=fsync
+
+          Verify downloads against SHA256SUMS first. Secure Boot: signed builds enroll the FlairiumOS MOK once via MokManager (docs/secure-boot.md); unsigned builds need Secure Boot off. Source: https://gitlab.com/openfiddles/FlairiumOS"
+          # Idempotent: a re-run of this job replaces the assets instead
+          # of failing because the release already exists.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+              dist/release/*.iso dist/release/SHA256SUMS
+            # Plain .iso only: drop any .xz assets an earlier run of this
+            # tag published before the plain-ISO switch.
+            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' | grep '\.xz$' | while read -r a; do
+              gh release delete-asset "$GITHUB_REF_NAME" "$a" --repo "$GITHUB_REPOSITORY" --yes
+            done || true
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "FlariumOS ${GITHUB_REF_NAME} (Ember)" --notes "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "FlariumOS ${GITHUB_REF_NAME} (Ember)" \
+              --notes "$notes" \
+              dist/release/*.iso dist/release/SHA256SUMS
+          fi
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json url --jq .url

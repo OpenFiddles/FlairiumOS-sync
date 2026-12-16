@@ -1,0 +1,138 @@
+#!/bin/sh
+# Flarium session body -- runs *inside* xinit, with DISPLAY already set.
+#
+# Alpine's plasma-workspace has no /usr/bin/startplasma-x11 (it is built
+# Wayland-first), so the session is assembled from the packaged Plasma 6 parts:
+# kwin_x11 as window manager and compositor, plasmashell for the desktop and the
+# panel, under one session bus. No Flarium panel layout, no KWin script and no
+# hand-drawn splash are installed: the desktop is the stock Plasma 6 one.
+export QT_QPA_PLATFORM=xcb
+# A session that runs as the setup user does not get the root session's
+# environment, and Plasma needs a runtime directory that this user owns.
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+export XDG_RUNTIME_DIR
+export XDG_CURRENT_DESKTOP=KDE
+export XDG_SESSION_TYPE=x11
+export KDE_FULL_SESSION=true
+export KDE_SESSION_VERSION=6
+export QT_QUICK_BACKEND=software
+
+EMULATED=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^flarium.emulated=//p')
+
+echo "  X11 session: DISPLAY=$DISPLAY server=${FLARIUM_SERVER:-xorg}"
+
+ORIENT=${FLARIUM_ORIENTATION:-$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^flarium.orientation=//p' | head -1)}
+[ -n "$ORIENT" ] || ORIENT=portrait
+
+# Match the panel to the orientation that was asked for. A panel whose native
+# mode already matches is left alone; otherwise it is rotated -- left for
+# portrait, normal for landscape. The emulator's scanout is sized before Xorg
+# starts, so nothing to do there.
+if command -v xrandr >/dev/null 2>&1; then
+    out=$(xrandr 2>/dev/null | awk '/ connected/ {print $1; exit}')
+    if [ -n "$out" ]; then
+        g=$(xrandr 2>/dev/null | awk -v o="$out" '$1 == o && $2 ~ /^[0-9]+x[0-9]+\+/ {print $2; exit}')
+        w=${g%%x*}; h=${g#*x}; h=${h%%+*}
+        if [ -n "$w" ] && [ -n "$h" ]; then
+            if [ "$ORIENT" = "landscape" ] && [ "$h" -gt "$w" ]; then
+                echo "  rotating $out ($w x $h) to landscape"
+                xrandr --output "$out" --rotate normal 2>&1
+            elif [ "$ORIENT" != "landscape" ] && [ "$w" -gt "$h" ]; then
+                echo "  rotating $out ($w x $h) to portrait"
+                xrandr --output "$out" --rotate left 2>&1
+            fi
+        fi
+    fi
+fi
+
+# The emulator has no GPU. KWin cannot composite there and exits when the mode
+# cannot be honoured, which leaves plasmashell waiting forever on a black
+# screen. Give the emulator its own KWin config with compositing off; the real
+# hardware config is never touched.
+FLARIUM_KWIN_ENV=""
+if [ "$EMULATED" = 1 ]; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+    # KWin reads kwinrc from XDG_CONFIG_HOME, which is the only way to give the
+    # emulator its own settings on this build (it has no --config option).
+    mkdir -p "$HOME/.config/flarium-kwin"
+    printf '[Compositing]\nEnabled=false\n' > "$HOME/.config/flarium-kwin/kwinrc"
+    # KWin starts the Plasma splash, and that splash only clears when the
+    # session manager says the session is ready -- which never happens in a
+    # session assembled from parts. It then covers the screen with black, so
+    # the emulator goes without it.
+    printf '[KSplash]\nEngine=none\n' > "$HOME/.config/flarium-kwin/ksplashrc"
+    FLARIUM_KWIN_ENV="XDG_CONFIG_HOME=$HOME/.config/flarium-kwin"
+    export FLARIUM_NO_SPLASH=1
+fi
+export FLARIUM_KWIN_ENV
+
+# Remote screen on :5901, for hardware with no local display. Not started in the
+# emulator: QEMU's -vnc already carries this framebuffer to the browser.
+if [ "$EMULATED" != 1 ] && command -v x11vnc >/dev/null 2>&1 && [ "${FLARIUM_VNC:-1}" != 0 ]; then
+    set -- -forever -shared -noxdamage -nolookup -rfbport 5901 -bg \
+           -o /var/log/x11vnc.log
+    if [ -s /root/.vnc/pass.txt ]; then
+        set -- "$@" -passwd "$(head -1 /root/.vnc/pass.txt)"
+    fi
+    if x11vnc -display "$DISPLAY" "$@"; then
+        echo "  x11vnc serving $DISPLAY on port 5901"
+    else
+        echo "  x11vnc failed, see /var/log/x11vnc.log"
+    fi
+fi
+
+# A stale autohide flag from an older image keeps the panel hidden for good, so
+# it is cleared before Plasma reads it. Panel visibility stays Plasma's own
+# setting otherwise.
+if [ -f "$HOME/.config/plasmashellrc" ]; then
+    python3 - <<'PYCLEAN'
+import pathlib, re
+p = pathlib.Path.home() / ".config/plasmashellrc"
+if p.exists():
+    text = p.read_text()
+    cleaned = re.sub(r"(?m)^panelVisibility=.*\n?", "", text)
+    if cleaned != text:
+        p.write_text(cleaned)
+        print("  shell:  cleared stale panel visibility")
+PYCLEAN
+fi
+
+# The variables below belong to the inner shell: it is given the environment
+# this script exported, and expands them there.
+# shellcheck disable=SC2016
+dbus-run-session -- /bin/sh -c '
+    # The Flarium colour scheme goes in first: Plasma reads its palette from
+    # kdeglobals while it starts, and a scheme applied to a running shell
+    # does not repaint the panel.
+    if [ -r /usr/local/share/color-schemes/Flarium.colors ] || [ -r /usr/share/color-schemes/Flarium.colors ]; then
+        plasma-apply-colorscheme Flarium >/dev/null 2>&1
+        echo "  look:   colour scheme Flarium is the session default"
+    fi
+    # KWin first: it owns compositing, and plasmashell will connect to it.
+    env $FLARIUM_KWIN_ENV kwin_x11 --replace &
+    sleep 3
+    plasmashell --no-respawn &
+    echo "  kwin + plasmashell started"
+    # A splash picked up from a stale config would sit on top of the desktop
+    # forever, and plasmashell would wait for it before drawing.
+    if [ -n "$FLARIUM_NO_SPLASH" ]; then
+        sleep 6
+        pkill -x ksplashqml 2>/dev/null
+        pkill -x plasma_waitforname 2>/dev/null
+    fi
+    # The wallpaper, applied by the wallpaper tool once the shell is there to
+    # take it. The colour scheme is already the session default (above).
+    # Nothing in this block may contain an apostrophe: it is one quoted string.
+    sleep 2
+    /usr/local/bin/flarium-desktop
+    # The root-side check wrote the result file already (flarium-session).
+    # This watcher runs in the user session bus, shows one Plasma
+    # notification only when updates exist, and opens Software Update when
+    # the notification is clicked. A failed or offline check stays quiet.
+    if [ -x /usr/local/bin/flarium-update-notify ]; then
+        /usr/local/bin/flarium-update-notify watch &
+    fi
+    wait
+'

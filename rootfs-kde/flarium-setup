@@ -1,0 +1,710 @@
+#!/bin/sh
+# flarium-setup -- FlariumOS first boot: name the machine, make the user, pick
+# a desktop profile (Full=Plasma, Light=Xfce, Minimal=TUI, Mobile=Plasma Mobile), then start it.
+#
+# Runs from inittab on tty1, before the session. /etc/flarium/setup.conf marks
+# the work as done; when it is there this script does nothing but exec
+# flarium-login, which asks for the user's password before flarium-session
+# starts the desktop.
+#
+# It is a console wizard on purpose. A Plasma-based setup app would need a
+# compositor, a session bus and a working DRM device *before* a user exists --
+# on a 4 GB USB stick in an old PC that is the one thing most likely to fail.
+# This is plain shell text on the console: no Qt, no GPU, no network, and it is
+# readable over a serial port as well.
+#
+# Re-run it on a running system with:  flarium-setup --force
+set -u
+
+CONF=/etc/flarium/setup.conf
+CONF_DIR=/etc/flarium
+TTY=/dev/tty1
+SERIAL=/dev/ttyS0
+SESSION=/usr/local/bin/flarium-session
+LOGIN=/usr/local/bin/flarium-login
+
+cmdline() { tr ' ' '\n' < /proc/cmdline 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+
+# Hand over to the console login. It asks for the user's password before
+# flarium-session starts the desktop; an image without flarium-login keeps the
+# old direct handoff.
+start_desktop() {
+    if [ -x "$LOGIN" ]; then
+        exec "$LOGIN"
+    fi
+    exec "$SESSION"
+}
+
+# Desktop profiles -- three different desktops, not trims of one:
+#   full     KDE Plasma (already huge by itself) + full default apps
+#   light    Xfce instead of Plasma, everything else like Full: same apps,
+#            mimeapps and user folders, Xfce panel launchers
+#   minimal  text only: the flarium-tui dashboard/menu on the console, no X
+#   mobile   Plasma Mobile phone shell (Wayland; needs a DRM device)
+# The choice is recorded as DESKTOP_PROFILE in setup.conf and flarium-session
+# starts the matching session at every boot.
+#
+# Desktop profiles are public aircake packages: the GitHub repo
+# OpenFiddles/Flairium-KDE carries flarium-kde-desktop (Full) and
+# flarium-kde-mobile (Mobile), and the Bitbucket flarium-packages repo
+# carries desktop-xfce (Light) and desktop-tui (Minimal). Choosing a profile
+# apk-adds its Alpine system packages and aircake-installs its desktop
+# package here at setup. No network, or any failure, falls back to
+# Full/Plasma with a clear message -- a profile must never leave a machine
+# without a desktop.
+# Plasma keys verified against the shipped Plasma 6 (kwin.kcfg, libKF6Baloo).
+ini_set() {  # ini_set <file> <group> <key> <value>
+    _f=$1 _g=$2 _k=$3 _v=$4
+    mkdir -p "$(dirname "$_f")"
+    [ -f "$_f" ] || : > "$_f"
+    # Drop any earlier setting of this key, then append group+key; KConfig
+    # merges repeated groups and the last value wins.
+    sed -i "/^$_k=/d" "$_f" 2>/dev/null || true
+    printf '\n[%s]\n%s=%s\n' "$_g" "$_k" "$_v" >> "$_f"
+}
+
+apply_profile() {  # apply_profile <full|light|minimal|mobile> <home>
+    _p=$1 _home=$2
+    _cfg="$_home/.config"
+    mkdir -p "$_cfg"
+    case $_p in
+        light|lightweight)
+            # Brand Light OpenFiddles: Flarium theme/icons/wallpaper,
+            # bottom panel with the Flarium menu, terminal colours.
+            # Seed is once-only per home; --force here because setup
+            # choosing Light is the moment branding must land, even
+            # over a stock panel an earlier version seeded.
+            if [ -x /usr/local/bin/flarium-xfce-seed ]; then
+                HOME="$_home" XDG_CONFIG_HOME="$_cfg" \
+                    /usr/local/bin/flarium-xfce-seed --force || true
+            else
+                _src=/etc/xdg/xfce4/panel/default.xml
+                if [ -f "$_src" ]; then
+                    _dst="$_cfg/xfce4/xfconf/xfce-perchannel-xml"
+                    mkdir -p "$_dst"
+                    sed 's/xfce4-appfinder\.desktop/xfce-settings-manager.desktop/' \
+                        "$_src" > "$_dst/xfce4-panel.xml"
+                fi
+            fi
+            ;;
+        mobile)
+            # Seed Ember wallpaper/scheme/home icons NOW, at setup
+            # time, so the first Mobile boot is never a blank bright
+            # screen. flarium-mobile --seed-only is once-only and
+            # keeps anything the user later changes.
+            mkdir -p "$_cfg/flarium"
+            printf 'DESKTOP_PROFILE=mobile\n' > "$_cfg/flarium/profile"
+            if [ -x /usr/local/bin/flarium-mobile ]; then
+                HOME="$_home" XDG_CONFIG_HOME="$_cfg" \
+                    /usr/local/bin/flarium-mobile --seed-only || true
+            fi
+            ;;
+        minimal)
+            # No graphical config to seed: flarium-tui reads setup.conf and
+            # the installed TUI apps. Record the choice in the home too, so
+            # a shell can see it without reading /etc.
+            mkdir -p "$_cfg/flarium"
+            printf 'DESKTOP_PROFILE=minimal\n' > "$_cfg/flarium/profile"
+            ;;
+        *)  # full, and anything unknown: Plasma with the shipped defaults
+            ini_set "$_cfg/kwinrc" KDE AnimationDurationFactor 1
+            ini_set "$_cfg/kwinrc" Compositing Enabled true
+            ini_set "$_cfg/baloofilerc" "Basic Settings" Indexing-Enabled true
+            ;;
+    esac
+}
+
+# install_profile <light|minimal|mobile> -> 0 when the profile is usable.
+# Alpine names verified in the 3.22 rootfs (xfce4 4.20 metapackage pulls
+# xfwm4/xfdesktop/xfce4-panel/xfce4-session/xfce4-settings/thunar).
+install_profile() {
+    # The image installs aircake in /usr/local/bin, and setup itself may run
+    # with a PATH that does not have it: look there first, so a profile that
+    # needs aircake is not reported as "not installed".
+    PATH=/usr/local/bin:$PATH
+    export PATH
+    case $1 in
+        # Setup downloads everything (Alyshia): even Full/Plasma + apps
+        # are apk/AirCake downloads, not baked into the small image.
+        # Already-baked full images just see apk no-op.
+        full)    _apk="plasma-desktop plasma-workspace kwin plasma-integration plasma-nm plasma-pa konsole dolphin systemsettings kdialog xorg-server xf86-input-libinput firefox kate gwenview ark okular spectacle xdg-user-dirs" _pkg=flarium-kde-desktop ;;
+        light)   _apk="xfce4 xfce4-terminal xfce4-whiskermenu-plugin firefox kate gwenview ark okular spectacle xdg-user-dirs" _pkg=desktop-xfce ;;
+        minimal) _apk="tmux micro htop mc curl git" _pkg=desktop-tui ;;
+        mobile)  _apk="plasma-mobile firefox" _pkg=flarium-kde-mobile ;;
+        *) return 0 ;;
+    esac
+    out "  profile: installing $1 (apk: $_apk; aircake: $_pkg)"
+    out "  profile: setup downloads everything; this needs the network"
+    log "install_profile $1: apk add --no-cache $_apk"
+    # The package list is meant to split into arguments.
+    # shellcheck disable=SC2086
+    if ! step apk add --no-cache $_apk; then
+        out "  profile: apk add failed; will retry on next boot"
+        out "  profile: the output is in $LOG"
+        return 1
+    fi
+    if command -v aircake >/dev/null 2>&1; then
+        # aircake --refresh update used to go to /dev/null, and its error is the
+        # reason the install below fails: keep it in the log.
+        if ! step aircake --refresh update; then
+            log "aircake --refresh update failed; the index may be stale, install will say why"
+        fi
+        if aircake installed 2>/dev/null | grep -q "^$_pkg "; then
+            out "  profile: $_pkg already installed"
+        elif step aircake -y install "$_pkg"; then
+            :
+        else
+            # A full image already carries the session body and Flarium files
+            # (for example the Mobile shell overrides); AirCake refuses to
+            # overwrite files no package owns. The session file check below
+            # is the real test: if they are already there, the profile works.
+            out "  profile: aircake install $_pkg did not replace existing image files; checking the session files"
+        fi
+    else
+        out "  profile: aircake is not installed; will retry on next boot"
+        return 1
+    fi
+    # The session body must actually be there, or the fallback is a lie.
+    case $1 in
+        light)   [ -x /usr/local/bin/flarium-xfce ] && command -v xfce4-session >/dev/null 2>&1 ;;
+        minimal) [ -x /usr/local/bin/flarium-tui ] ;;
+        mobile)  [ -x /usr/local/bin/flarium-mobile ] && command -v startplasmamobile >/dev/null 2>&1 ;;
+        full)    command -v plasmashell >/dev/null 2>&1 ;;
+    esac || {
+        out "  profile: $1 session files missing after install; will retry on next boot"
+        return 1
+    }
+    out "  profile: $1 desktop installed"
+    return 0
+}
+
+# Offline-testable entry: flarium-setup --apply-profile <profile> <home>
+if [ "${1:-}" = "--apply-profile" ]; then
+    apply_profile "${2:-full}" "${3:?home directory needed}"
+    exit 0
+fi
+
+# ---------------------------------------------------------------- the log
+# Every step that can fail writes its real command, its exit code and the last
+# lines of its own output to this file. The console stays as short as it was: it
+# names the file once, and each failure points at it. A machine nobody can watch
+# -- a USB stick, a VM, a report from someone else -- then explains itself
+# afterwards, instead of leaving one summary line and nothing to read.
+LOG=/var/log/flarium-setup.log
+mkdir -p /var/log 2>/dev/null || true
+# touch, not ': >>file': busybox sh abandons the whole script when the
+# redirection of a special builtin fails, and a read-only /var -- the root of a
+# release CD, mounted from a read-only loop device -- is a normal case here.
+if ! touch "$LOG" 2>/dev/null; then
+    # Give the log a writable /var/log for this boot, so the path is the same
+    # whether the root can be written or not.
+    mount -t tmpfs -o mode=755 tmpfs /var/log 2>/dev/null || true
+    touch "$LOG" 2>/dev/null || LOG=/tmp/flarium-setup.log
+fi
+# Last resort: never write to a path that turns every log line into an error.
+touch "$LOG" 2>/dev/null || LOG=/dev/null
+STEP_OUT=/tmp/flarium-setup.step
+
+log() {
+    printf '%s | %s\n' "$(date '+%H:%M:%S' 2>/dev/null || echo '--:--:--')" "$*" \
+        >>"$LOG" 2>/dev/null
+    return 0
+}
+
+# step <command...>: run one step and record, in the log, the command as it was
+# run, the last 20 lines of its own output and its exit code. The step's output
+# is kept in $STEP_OUT too, so a caller can still read it. Returns the step's
+# own exit code; nothing is printed on the console here.
+step() {
+    printf '$ %s\n' "$*" >>"$LOG" 2>/dev/null
+    "$@" >"$STEP_OUT" 2>&1
+    _rc=$?
+    tail -n 20 "$STEP_OUT" | sed 's/^/    /' >>"$LOG" 2>/dev/null
+    printf 'exit %s\n' "$_rc" >>"$LOG" 2>/dev/null
+    return $_rc
+}
+
+# Output goes to tty1 and, when the machine has one, to the serial port: a
+# machine with no working graphics is debugged over that cable. Input is always
+# the PC keyboard on tty1.
+out() {
+    printf '%s\n' "$*" >>"$TTY" 2>/dev/null
+    [ -e "$SERIAL" ] && printf '%s\n' "$*" >>"$SERIAL" 2>/dev/null
+    return 0
+}
+prompt() {
+    printf '%s' "$1" >>"$TTY" 2>/dev/null
+    [ -e "$SERIAL" ] && printf '%s' "$1" >>"$SERIAL" 2>/dev/null
+    return 0
+}
+
+force=0
+[ "${1:-}" = "--force" ] && force=1
+
+# Already set up, or asked to skip: straight to the console login.
+if [ "$force" -eq 0 ]; then
+    if [ "$(cmdline flarium.setup)" = "skip" ]; then
+        start_desktop
+    fi
+    if [ -f "$CONF" ] && grep -q '^DONE=1$' "$CONF" 2>/dev/null; then
+        start_desktop
+    fi
+fi
+
+# tty1 stays open for the whole run: the console has no controlling terminal
+# here, so it is opened once and read and written through this descriptor.
+if ! exec 3<>"$TTY" 2>/dev/null; then
+    echo "flarium-setup: cannot open $TTY" >&2
+    exit 1
+fi
+
+# Plymouth still holds the screen from the initramfs. This is a console screen,
+# not a splash: text written on a terminal nobody can see is not a setup screen,
+# and the keyboard must belong to this console. So let the splash go first, then
+# clear the console for the questions.
+if command -v plymouth >/dev/null 2>&1 && plymouth --ping >/dev/null 2>&1; then
+    plymouth quit >/dev/null 2>&1 || pkill -x plymouthd 2>/dev/null || true
+    sleep 1
+fi
+printf '\033[2J\033[H' >>"$TTY" 2>/dev/null
+
+ask() {  # ask <question> <default> -> sets $answer
+    _q=$1 _d=$2
+    while :; do
+        if [ -n "$_d" ]; then
+            prompt "$_q [$_d]: "
+        else
+            prompt "$_q: "
+        fi
+        IFS= read -r answer <&3 || answer=""
+        [ -n "$answer" ] || answer=$_d
+        [ -n "$answer" ] && return 0
+        out "  a value is needed"
+    done
+}
+
+ask_hidden() {  # ask_hidden <question> -> sets $answer, nothing echoed
+    stty -echo <&3 2>/dev/null || true
+    prompt "$1: "
+    IFS= read -r answer <&3 || answer=""
+    stty echo <&3 2>/dev/null || true
+    out ""
+}
+
+menu() {  # menu <question> <count> [default] -> sets $choice to 1..count
+    _q=$1 _n=$2 _def=${3:-1}
+    while :; do
+        prompt "$_q [$_def]: "
+        IFS= read -r choice <&3 || choice=""
+        [ -n "$choice" ] || choice=$_def
+        case $choice in
+            *[!0-9]*) choice="" ;;
+        esac
+        if [ -n "$choice" ] && [ "$choice" -ge 1 ] && [ "$choice" -le "$_n" ]; then
+            return 0
+        fi
+        out "  enter a number from 1 to $_n"
+    done
+}
+
+valid_host() {
+    case $1 in
+        ''|-*|*[!a-z0-9-]*) return 1 ;;
+    esac
+    [ ${#1} -le 63 ]
+}
+
+valid_user() {
+    case $1 in
+        ''|[!a-z_]*|*[!a-z0-9_-]*) return 1 ;;
+    esac
+    [ ${#1} -le 32 ]
+}
+
+# Fresh install / factory reset (no setup.conf): the Rust system setup
+# screen is the setup executable when it is installed (the flarium-setup
+# .airp package, /usr/local/bin/flarium-setup-gui). It runs first and
+# records the desktop-mode choice; this wizard then asks the questions
+# that need a bare console (language, user, passwords) with that profile
+# as the default. Without the Rust binary -- or with FLARIUM_SETUP_SHELL=1
+# -- this shell wizard is the whole setup, as before. Factory reset is
+# deleting /etc/flarium/setup.conf and rebooting.
+RUST_SETUP=/usr/local/bin/flarium-setup-gui
+if [ ! -f "$CONF" ] && [ -x "$RUST_SETUP" ] && [ -z "${FLARIUM_SETUP_SHELL:-}" ]; then
+    "$RUST_SETUP" --no-restart-offer <&3 >>"$TTY" 2>&1 || true
+fi
+
+# ---------------------------------------------------------------- questions
+out ""
+out "  FLARIUM SETUP"
+out "  --------------"
+out "  A few questions, then this machine starts its desktop."
+out "  Enter takes the default shown in [brackets]."
+out ""
+out "  Steps and their output are logged in $LOG"
+log "flarium-setup started: log $LOG, console $TTY, serial $SERIAL"
+out ""
+
+out "  Language"
+out "    1 English      2 Deutsch       3 Francais    4 Espanol"
+out "    5 Italiano     6 Portugues     7 Nederlands  8 Polski"
+out "    9 Russian     10 Japanese     11 Chinese"
+menu "  Language" 11
+case $choice in
+    1) LANG_CODE=en_US LANG_NAME=English ;;
+    2) LANG_CODE=de_DE LANG_NAME=Deutsch ;;
+    3) LANG_CODE=fr_FR LANG_NAME=Francais ;;
+    4) LANG_CODE=es_ES LANG_NAME=Espanol ;;
+    5) LANG_CODE=it_IT LANG_NAME=Italiano ;;
+    6) LANG_CODE=pt_BR LANG_NAME=Portugues ;;
+    7) LANG_CODE=nl_NL LANG_NAME=Nederlands ;;
+    8) LANG_CODE=pl_PL LANG_NAME=Polski ;;
+    9) LANG_CODE=ru_RU LANG_NAME=Russian ;;
+   10) LANG_CODE=ja_JP LANG_NAME=Japanese ;;
+   11) LANG_CODE=zh_CN LANG_NAME=Chinese ;;
+esac
+out "  language: $LANG_NAME ($LANG_CODE)"
+
+while :; do
+    ask "  Keyboard layout (us, de, fr, ...)" us
+    KB=$answer
+    # kbd keeps its layouts here; when the directory is absent the layout is
+    # not checked, so an image without kbd still lets setup finish.
+    if [ -d /usr/share/bkeymaps ] && [ ! -d "/usr/share/bkeymaps/$KB" ]; then
+        out "  no layout '$KB' in /usr/share/bkeymaps"
+        continue
+    fi
+    break
+done
+
+out "  Time zone"
+out "    1 UTC              2 Europe/London    3 Europe/Berlin"
+out "    4 Europe/Paris     5 Europe/Madrid    6 America/New_York"
+out "    7 America/Chicago  8 America/Los_Angeles"
+out "    9 America/Sao_Paulo  10 Asia/Tokyo    11 Asia/Shanghai"
+out "   12 Australia/Sydney  13 other: type it, e.g. Europe/Rome"
+menu "  Time zone" 13
+case $choice in
+    1) TZ=UTC ;;
+    2) TZ=Europe/London ;;
+    3) TZ=Europe/Berlin ;;
+    4) TZ=Europe/Paris ;;
+    5) TZ=Europe/Madrid ;;
+    6) TZ=America/New_York ;;
+    7) TZ=America/Chicago ;;
+    8) TZ=America/Los_Angeles ;;
+    9) TZ=America/Sao_Paulo ;;
+   10) TZ=Asia/Tokyo ;;
+   11) TZ=Asia/Shanghai ;;
+   12) TZ=Australia/Sydney ;;
+   13)
+        while :; do
+            ask "  Time zone name" UTC
+            TZ=$answer
+            [ -f "/usr/share/zoneinfo/$TZ" ] && break
+            out "  no zone '$TZ' in /usr/share/zoneinfo"
+        done
+        ;;
+esac
+
+while :; do
+    ask "  Host name" flarium
+    HOST=$answer
+    valid_host "$HOST" && break
+    out "  use lower-case letters, digits and '-', up to 63 characters"
+done
+
+while :; do
+    ask "  User name" flarium
+    USER_NAME=$answer
+    valid_user "$USER_NAME" && break
+    out "  use lower-case letters, digits, '-', '_', starting with a letter or '_'"
+done
+
+USER_PASS=""
+while :; do
+    ask_hidden "  Password for $USER_NAME (empty leaves it locked)"
+    first=$answer
+    [ -z "$first" ] && break
+    ask_hidden "  Repeat the password"
+    [ "$answer" = "$first" ] && { USER_PASS=$first; break; }
+    out "  the two passwords differ, try again"
+done
+
+ROOT_PASS=""
+while :; do
+    ask_hidden "  Root password (empty keeps root locked)"
+    first=$answer
+    [ -z "$first" ] && break
+    ask_hidden "  Repeat the password"
+    [ "$answer" = "$first" ] && { ROOT_PASS=$first; break; }
+    out "  the two passwords differ, try again"
+done
+
+out "  Desktop profile"
+out "    1 Full           KDE Plasma desktop, all default apps, panel"
+out "                     pins, night light, file indexing"
+out "    2 Light          Xfce desktop instead of Plasma; same apps,"
+out "                     folders and defaults, much lighter"
+out "    3 Minimal        text only: TUI dashboard and menu on the"
+out "                     console (tmux, editor, files, monitor), no X"
+out "    4 Mobile         Plasma Mobile phone shell (Wayland, touch;"
+out "                     needs a DRM device, falls back to Plasma)"
+_profile_default=1
+case $(sed -n 's/^DESKTOP_PROFILE=//p' "$CONF" 2>/dev/null | head -1) in
+    light|lightweight) _profile_default=2 ;;
+    minimal)           _profile_default=3 ;;
+    mobile)            _profile_default=4 ;;
+esac
+menu "  Desktop profile" 4 "$_profile_default"
+case $choice in
+    1) DESKTOP_PROFILE=full ;;
+    2) DESKTOP_PROFILE=light ;;
+    3) DESKTOP_PROFILE=minimal ;;
+    4) DESKTOP_PROFILE=mobile ;;
+esac
+out "  profile: $DESKTOP_PROFILE"
+
+# App runtimes (docs/runtimes.md): AirPacket native .airp is always
+# on; the rest are honest-maturity choices. Install is non-fatal.
+out "  App runtimes (AirPacket .airp native is always on)"
+RUNTIMES=airpacket
+ask_runtime() {  # ask_runtime <id> <label>
+    prompt "    Install $2? [y/N]: "
+    IFS= read -r answer <&3 || answer=""
+    case $answer in y|Y|yes|YES) RUNTIMES="$RUNTIMES,$1" ;; esac
+}
+ask_runtime android "Android ART (custom, in progress)"
+ask_runtime windows "Windows API via Wine (real, can be slow)"
+ask_runtime macos "macOS apps via Darling study (partial)"
+out "  runtimes: $RUNTIMES"
+
+out ""
+out "  host name   $HOST"
+out "  user        $USER_NAME"
+out "  language    $LANG_NAME ($LANG_CODE)"
+out "  keyboard    $KB"
+out "  time zone   $TZ"
+out "  profile     $DESKTOP_PROFILE"
+out "  runtimes    $RUNTIMES"
+if [ -n "$USER_PASS" ]; then
+    out "  user pass   set"
+else
+    out "  user pass   locked (no login)"
+fi
+if [ -n "$ROOT_PASS" ]; then
+    out "  root pass   set"
+else
+    out "  root pass   locked"
+fi
+out ""
+while :; do
+    prompt "  Write this and start the desktop? [Y/n]: "
+    IFS= read -r answer <&3 || answer=""
+    case $answer in
+        ''|y|Y|yes|YES) break ;;
+        n|N|no|NO)
+            out "  setup cancelled, nothing was written"
+            exec 3<&- 2>/dev/null || true
+            start_desktop
+            ;;
+        *) out "  answer y or n" ;;
+    esac
+done
+
+# ---------------------------------------------------------------- apply
+echo "FLARIUM SETUP: applying" >>"$SERIAL" 2>/dev/null
+# The answers, without the passwords: what a failed step was working with.
+log "answers: host=$HOST user=$USER_NAME language=$LANG_CODE keyboard=$KB timezone=$TZ profile=$DESKTOP_PROFILE runtimes=$RUNTIMES"
+
+mkdir -p "$CONF_DIR" /etc/X11/xorg.conf.d /etc/conf.d ||
+    log "mkdir $CONF_DIR /etc/X11/xorg.conf.d /etc/conf.d: exit $?"
+
+# Machine name.
+printf '%s\n' "$HOST" > /etc/hostname || log "write /etc/hostname: exit $?"
+step hostname "$HOST" || true
+cat > /etc/hosts <<HOSTS
+127.0.0.1   localhost
+127.0.1.1   $HOST
+::1         localhost
+HOSTS
+
+# Keyboard: console layout for a VT, X layout for Plasma.
+printf 'keymap="%s"\n' "$KB" > /etc/conf.d/keymaps
+if [ -d /usr/share/bkeymaps ] && command -v loadkeys >/dev/null 2>&1; then
+    step loadkeys "$KB" || true
+fi
+cat > /etc/X11/xorg.conf.d/20-flarium-keyboard.conf <<KEYBOARD
+# Written by flarium-setup at first boot.
+Section "InputClass"
+    Identifier "flarium keyboard"
+    MatchIsKeyboard "on"
+    Option "XkbLayout" "$KB"
+EndSection
+KEYBOARD
+
+# Time zone.
+if [ -f "/usr/share/zoneinfo/$TZ" ]; then
+    ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
+    printf '%s\n' "$TZ" > /etc/timezone
+fi
+
+# Language. Alpine uses musl, so this is the language Plasma and the programs
+# read, not a glibc locale that has to be generated.
+printf 'LANG=%s.UTF-8\n' "$LANG_CODE" > /etc/locale.conf
+
+# The user account.
+if id "$USER_NAME" >/dev/null 2>&1; then
+    out "  user $USER_NAME exists, keeping it"
+else
+    # busybox's own message is the reason (a full disk, a read-only root, a bad
+    # entry in /etc/passwd), so it goes in the log before the console line.
+    if ! step adduser -D -s /bin/sh "$USER_NAME"; then
+        out "  FATAL: could not create user $USER_NAME"
+        out "  the reason is in $LOG"
+        exec sh -i <&3 >&3 2>&3
+    fi
+fi
+for g in wheel audio video input tty dialout; do
+    step addgroup "$USER_NAME" "$g" || true
+done
+
+set_password() {  # set_password <user> <password>
+    # The password itself is never logged: the command and its exit code are.
+    printf '%s:%s\n' "$1" "$2" | chpasswd 2>>"$LOG" && return 0
+    # No chpasswd on this image: busybox passwd reads the password twice.
+    printf '%s\n%s\n' "$2" "$2" | passwd "$1" >>"$LOG" 2>&1
+}
+
+if [ -n "$USER_PASS" ]; then
+    if set_password "$USER_NAME" "$USER_PASS"; then
+        log "chpasswd $USER_NAME: exit 0"
+    else
+        log "chpasswd $USER_NAME: exit $?"
+        out "  WARNING: the user password was not set"
+        out "  the reason is in $LOG"
+    fi
+else
+    step passwd -l "$USER_NAME" || true
+fi
+if [ -n "$ROOT_PASS" ]; then
+    if set_password root "$ROOT_PASS"; then
+        log "chpasswd root: exit 0"
+    else
+        log "chpasswd root: exit $?"
+        out "  WARNING: the root password was not set"
+        out "  the reason is in $LOG"
+    fi
+else
+    step passwd -l root || true
+fi
+
+# Plasma's own language settings for this user. KDE reads these from the user's
+# config, so the language must be written into that home directory.
+USER_HOME=$(awk -F: -v u="$USER_NAME" '$1 == u { print $6 }' /etc/passwd)
+USER_UID=$(id -u "$USER_NAME" 2>/dev/null || echo 1000)
+if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
+    mkdir -p "$USER_HOME/.config"
+    cat > "$USER_HOME/.config/plasma-localerc" <<LOCALE
+[Formats]
+LANG=$LANG_CODE.UTF-8
+
+[Translations]
+LANGUAGE=$LANG_CODE
+LOCALE
+    cat > "$USER_HOME/.config/kxkbrc" <<KXKB
+[Layout]
+LayoutList=$KB
+Use=true
+KXKB
+    # Standard user folders, and the Flarium skel defaults (mimeapps, night
+    # light, user-dirs) for homes adduser did not seed from /etc/skel. The
+    # flarium-kde-theme package also ships them under /usr/local/share for
+    # images whose /etc/skel copy was not seeded at build time.
+    for d in Desktop Documents Downloads Music Pictures Public Templates Videos; do
+        mkdir -p "$USER_HOME/$d"
+    done
+    for _skel in /etc/skel/.config /usr/local/share/flarium/skel/config; do
+        [ -d "$_skel" ] || continue
+        for f in "$_skel"/*; do
+            [ -e "$f" ] || continue
+            [ -e "$USER_HOME/.config/$(basename "$f")" ] || cp "$f" "$USER_HOME/.config/" 2>/dev/null || true
+        done
+    done
+    # Each desktop profile is an aircake package: install the chosen one now
+    # (apk deps + aircake payload). Failure rewrites the recorded profile to
+    # full, so setup.conf never promises a desktop that is not there.
+    # The profile download needs an address, and nothing before this
+    # step brings the wired network up: flarium-session does it, but only after
+    # setup hands over. Ask for the lease here, once, and say nothing when the
+    # machine has no cable (the profile step reports that in its own line).
+    if [ -x /usr/local/bin/flarium-network ]; then
+        if step /usr/local/bin/flarium-network up; then
+            log "flarium-network up: exit 0"
+        else
+            log "flarium-network up: exit $? (no cable, or no network device)"
+        fi
+        # What flarium-network said, on the console as before, and in the log.
+        while IFS= read -r line; do
+            out "  $line"
+        done <"$STEP_OUT"
+    fi
+    # A profile that cannot be downloaded keeps the answers (this comment used
+    # to promise that and then delete setup.conf, sending the person back to the
+    # first question with the host name, user and passwords gone). The machine
+    # records Full instead, says so, and starts Plasma.
+    DESKTOP_FALLBACK=0
+    if ! install_profile "$DESKTOP_PROFILE"; then
+        _wanted=$DESKTOP_PROFILE
+        DESKTOP_PROFILE=full
+        DESKTOP_FALLBACK=1
+        out "  profile: $_wanted could not be downloaded (see $LOG)"
+        out "  profile: this machine starts Plasma (full) instead"
+        log "profile $_wanted failed: setup.conf will record full, the session starts Plasma"
+    fi
+    if [ "$DESKTOP_FALLBACK" = 1 ] && ! command -v plasmashell >/dev/null 2>&1; then
+        # Full is not there either: one plain line, and a shell instead of the
+        # first question again. setup.conf is not written, so the next boot
+        # asks the questions once more with a working network.
+        out "  FATAL: no desktop could be installed; this machine needs a network and a reboot"
+        out "  the reason is in $LOG"
+        log "fallback to full failed: plasmashell is not installed, setup.conf not written"
+        exec sh -i <&3 >&3 2>&3
+    fi
+    # Desktop profile config (full/light/minimal), after skel seeding
+    # so profile values win over the shipped defaults.
+    apply_profile "$DESKTOP_PROFILE" "$USER_HOME" || log "apply_profile $DESKTOP_PROFILE: exit $?"
+    if [ "$RUNTIMES" != airpacket ] && [ -x /usr/local/bin/flarium-runtimes ]; then
+        # shellcheck disable=SC2086
+        step /usr/local/bin/flarium-runtimes install $(printf '%s' "$RUNTIMES" | tr ',' ' ') || true
+    fi
+    chown -R "$USER_UID:$USER_UID" "$USER_HOME/.config" "$USER_HOME/.local" 2>/dev/null ||
+        log "chown $USER_HOME/.config: exit $?"
+fi
+
+# The record the session reads. No password ever goes in this file.
+cat > "$CONF" <<RECORD
+# Written by flarium-setup. Delete this file, or run flarium-setup --force,
+# to see the setup screen again on the next boot.
+DONE=1
+HOSTNAME=$HOST
+USERNAME=$USER_NAME
+LANGUAGE=$LANG_CODE
+KEYBOARD=$KB
+TIMEZONE=$TZ
+DESKTOP_PROFILE=$DESKTOP_PROFILE
+RUNTIMES=$RUNTIMES
+RECORD
+chmod 644 "$CONF" || log "chmod $CONF: exit $?"
+log "wrote $CONF: DONE=1 host=$HOST user=$USER_NAME profile=$DESKTOP_PROFILE runtimes=$RUNTIMES"
+
+out ""
+out "  setup: complete"
+out "  user     $USER_NAME"
+out "  host     $HOST"
+out "  starting the $DESKTOP_PROFILE desktop"
+out ""
+echo "FLARIUM SETUP: complete, user $USER_NAME, host $HOST" >>"$SERIAL" 2>/dev/null
+
+exec 3<&-
+start_desktop

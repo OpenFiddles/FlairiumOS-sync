@@ -1,0 +1,156 @@
+# Desktop profiles
+
+First-boot setup (`flarium-setup`) asks for a desktop profile after the
+password questions. Enter takes **Full**. The choice is recorded as
+`DESKTOP_PROFILE=full|light|minimal|mobile` in `/etc/flarium/setup.conf` (older
+records without it, and the old `lightweight` value, are understood:
+missing means full, `lightweight` means light) and `flarium-session`
+starts the matching session at every boot.
+
+The four profiles are four different desktops, not trims of one:
+
+| | Full (default) | Light | Minimal | Mobile |
+| --- | --- | --- | --- | --- |
+| Desktop | KDE Plasma 6 | Xfce 4.20 | text only, `flarium-tui` | Plasma Mobile 6.3 (phone shell) |
+| In the base image | yes — Plasma is the image default | no | no | no |
+| Default apps | Firefox, Kate, Gwenview, Ark, Okular, Spectacle, Dolphin, Konsole, Settings | same apps, Thunar + Xfce Terminal added | tmux, micro, htop, mc, curl, git | Plasma Mobile shell + maliit keyboard (via `plasma-mobile`) |
+| Panel / launchers | Dolphin, Konsole, Settings, Firefox pins | Flarium-branded bottom panel: Whisker "Flarium" menu, terminal, files, Firefox, settings | TUI menu + tmux workspace | phone home screen + app drawer |
+| Night light, indexing | on | Plasma defaults seeded, unused by Xfce | n/a | Plasma Mobile defaults |
+| X server | yes | yes | **no** | **no** — Wayland (`kwin_wayland`, needs a DRM device) |
+
+Every profile is an aircake package. The KDE desktop layer lives in the GitHub
+repo `OpenFiddles/Flairium-KDE` (enabled by `/etc/aircake/sources.json`); Light
+and Minimal live in the public aircake package repo — Bitbucket
+`openfiddles/flairium-packages`, under `packages/`:
+
+- `flarium-kde-desktop` (Flairium-KDE) — theme, motion, about, setup window, launchers; Full
+- `flarium-kde-mobile` (Flairium-KDE) — Plasma Mobile shell overrides and launcher; Mobile
+- `packages/desktop-xfce` — `files/bin/flarium-xfce`, the Xfce session body
+- `packages/desktop-tui` — `files/bin/flarium-tui`, the TUI dashboard/menu
+
+Choosing a profile at setup needs the network once: setup `apk add`s that
+profile's Alpine system packages (`plasma-desktop plasma-workspace ...`,
+`plasma-mobile`, `xfce4 xfce4-terminal`, or `tmux micro htop mc curl git` —
+aircake packages are files, so system dependencies are apk's job, stated in each
+package's description), then `aircake install flarium-kde-desktop` /
+`flarium-kde-mobile` / `desktop-xfce` / `desktop-tui` for the session payload.
+If anything fails — offline first boot included — setup says so plainly and
+falls back to Full/Plasma, recording `full` in `setup.conf`. A profile must
+never leave a machine without a desktop.
+The same fallback exists at boot: if the recorded profile's session
+files are missing, `flarium-session` logs it and starts Plasma.
+
+Minimal's TUI is a dashboard (host, kernel, memory, disk, network,
+aircake package count) and a menu: files (`mc`), editor (`micro`),
+monitor (`htop`), `aircake list`, a tmux workspace with menu + files +
+monitor side by side, a shell, and exit. Missing optional apps are named
+and skipped, never fatal. `flarium-tui --check` prints the dashboard and
+exits, for smoke tests.
+
+## Switching later
+
+Use the **Desktop Mode** screen — the Rust system setup app
+(separate project, `~/workspace/flarium-setup`; ships as the
+`flarium-setup` .airp package, see `docs/airp.md`). It shows the
+current mode, the installed profile packages and the setup summary,
+and switches with the same rules as first boot: install what the new
+mode needs, then record `DESKTOP_PROFILE`, failure keeps the old mode.
+It offers to restart the session now (clean logout; inittab respawns
+the session in the new mode) or apply at next boot.
+
+- Launcher: **Desktop Mode** in the app menu
+  (`flarium-mode.desktop`), or run `flarium-mode` in any terminal —
+  Konsole, Xfce Terminal, the Minimal TUI (menu entry there too) or a
+  bare tty. On a graphical Plasma session the setup screen is the KDE
+  Plasma / KWin window (`flarium-setup-window` + `flarium-setup.qml`,
+  a Plasma applet shown by plasmawindowed, the flarium-about pattern)
+  with a card per mode; clicking one runs the Rust backend in Konsole
+  so install output and the doas prompt are visible. In a terminal /
+  Minimal, `flarium-mode` execs the Rust TUI
+  (`/usr/local/bin/flarium-setup-gui`) when installed, else shows its
+  own terminal menu (kdialog dialog when a display is there).
+  `FLARIUM_MODE_TUI=1` forces the TUI on Plasma, `FLARIUM_MODE_SHELL=1`
+  forces the shell fallback.
+- CLI: `flarium-mode full|light|minimal|mobile [--yes] [--restart]`,
+  `flarium-mode --current`, `flarium-mode --dry-run`.
+- Switching needs root for apk/aircake/setup.conf. The setup user is
+  in `wheel` and doas ships configured for wheel
+  (`/etc/doas.d/flarium.conf`, `permit persist :wheel`), so the screen
+  elevates through doas and asks for your own password — root may be
+  locked.
+- The setup screen also shows the setup summary (user, language,
+  timezone) and can re-run first-boot setup.
+
+Fresh install / factory reset: when `/etc/flarium/setup.conf` is
+missing, the first-boot wizard prefers the Rust setup screen when it
+is installed (it records the desktop-mode choice, then the wizard
+asks language/user/password questions with that profile as default),
+and falls back to its own console questions without it.
+`FLARIUM_SETUP_SHELL=1` forces the shell wizard. Factory reset is
+deleting `/etc/flarium/setup.conf` and rebooting.
+
+By hand it still works too: edit `DESKTOP_PROFILE` in
+`/etc/flarium/setup.conf` (install the profile first:
+`apk add xfce4 xfce4-terminal && aircake install desktop-xfce`, or the
+TUI equivalents), or re-run `flarium-setup --force`. Nothing is
+uninstalled by switching; Plasma stays in the image either way.
+
+Offline checks: `flarium-setup --apply-profile light <home>` writes the
+config a profile seeds, and `flarium-session --profile-session <profile>`
+prints the session body a profile maps to (`plasma`/`xfce`/`tui`/`mobile`).
+
+Mobile notes: Plasma Mobile is Wayland-only (`startplasmamobile` →
+`startplasma-wayland` with the `org.kde.plasma.mobileshell` shell) and
+needs a real DRM device (`/dev/dri/card0`). In QEMU/Xvfb previews, or
+if the package is missing, `flarium-session` logs it and falls back to
+Plasma — a recorded Mobile profile never leaves a black screen.
+`plasma-mobile` (not `plasma-mobile-meta`) is apk-added on purpose:
+the meta package drags in telephony/sensor/tinydm pieces a first
+profile switch does not need.
+
+Mobile first boot is seeded, never blank: choosing Mobile (and, as a
+backstop, every `flarium-mobile` start) runs the once-only Ember
+seed — `ColorScheme=Flarium`, the Ember wallpaper on every
+mobileshell containment, Folio home page + favourites with the
+default apps that are actually installed, and no second Plasma
+Mobile wizard over Flairium setup. Marker:
+`~/.config/flarium-mobile-seeded-v4`; later user changes stick.
+Check with `flarium-mobile --check`, seed by hand with
+`flarium-mobile --seed-only`. The image ships `flarium-mobile` +
+ember icons; the `desktop-mobile` package carries the same script
+plus wallpaper/colour-scheme/icons under `files/share/` for machines
+that switch after install.
+
+Mobile shell is Ember, not stock-transparent (2026-12-12, "I need a
+status bar and etc."): `rootfs-kde/mobile-shell/` ships QML overrides
+installed to `/usr/local/share/plasma/` (searched before `/usr/share`,
+so they shadow Alpine's stock Plasma Mobile without forking it) —
+status bar containment (solid ink bar, ember underline, stock
+clock/signal/bluetooth/wifi/volume/battery/tray indicators; seed sets
+`statusBarScaleFactor=1.5`, date + battery % on), navigation/task
+bar (solid ink, ember top line, `flarium-ember` home button), the
+`Flarium` Plasma theme and `org.flarium.ember.mobile` look-and-feel
+(quick-settings tiles, action/app drawer and lock screen inherit the
+solid OpenFiddles colours; lock wallpaper seeded too). Quick-settings
+tiles themselves are stock Plasma Mobile, recoloured by the scheme.
+
+Android/iOS-close polish (2026-12-12): Folio home/drawer override
+(solid rounded-square icon backplates, favourites dock pill, solid
+ink app drawer with search pill + grid, ember page dots), mobileshell
+lock-screen override (big clock/date, solid notification cards,
+swipe-up pill, PIN pad, no wallpaper blur), iOS-style home pill in
+the nav bar (tap/swipe-up = Home, swipe-up-pause or long-press =
+Recents, haptics), and a `mobiletaskswitcher` KWin-effect override
+(solid ink recents cards/shade, ember home icon). Seed v4 writes
+Folio `Pages`/`Favourites` at containment root (where Folio
+reads/writes them; proven in chroot) plus a `[General]` copy, and
+enables task-switcher previews + vibrations. Honest gap: in the
+nested Xvfb chroot test the dock pill + home pill render and seeded
+Pages survive a shell run, but home icon delegates still do not
+visibly render (stock Folio behaves the same in that harness);
+real-device/first-boot check still needed. Quick-settings shade and
+drawer swipe are likewise not click/swipe-tested in chroot.
+
+Setup window: solid OpenFiddles cards (no liquid glass), hover/focus
+states, current-mode pill, click or keys `1`–`4`, `R` re-runs
+first-boot setup, `Esc` cancels, and a choice is taken once.

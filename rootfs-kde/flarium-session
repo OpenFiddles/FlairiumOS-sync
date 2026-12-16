@@ -1,0 +1,584 @@
+#!/bin/sh
+# Flarium session -- the desktop DESKTOP_PROFILE in setup.conf chose:
+#   full    KDE Plasma 6 (portrait or landscape)
+#   light   Xfce, same apps and defaults, lighter desktop
+#   minimal text only: flarium-tui on the console, no X server at all
+#   mobile  Plasma Mobile phone shell (Wayland, needs a DRM device)
+# Missing/unknown profile, or a missing Xfce/TUI binary, falls back to
+# Plasma with a log line, so a bad record never leaves a black screen.
+#
+# Runs from inittab on tty1. Three things here are not optional:
+#   * /run, /tmp and /dev/shm must be tmpfs. The root is shared over 9p, and 9p
+#     cannot host unix sockets, so dbus would fail to bind.
+#   * The user's runtime dir must exist before the session starts.
+#   * HOME must be set, or Plasma writes its config to /.config and dies part
+#     way through.
+#
+# Plasma itself is not configured here. There is no Flarium panel layout, no
+# KWin script and no hand-drawn boot screen: the desktop is the one the packaged
+# Plasma 6 files in the rootfs draw, and the boot splash is Plymouth.
+#
+# Orientation comes in two halves: this file picks the screen size, and
+# flarium-x11 rotates a panel whose native mode is the other way up. A panel that
+# already boots the way it was asked for is left untouched.
+#
+# Two display paths, chosen by hardware:
+#   * /dev/dri/card0 present  -> Xorg on the console, as on any Linux machine
+#   * no DRM device (QEMU)    -> Xvfb; QEMU's own -vnc carries that screen out
+# FLARIUM_SESSION=wayland forces the Wayland path, which needs a real GPU.
+LOG=/var/log/flarium-session.log
+CONF=/etc/flarium/setup.conf
+
+# profile -> session body. Offline-testable:
+#   flarium-session --profile-session [profile]  prints plasma|xfce|tui|mobile
+# With no argument it reads DESKTOP_PROFILE from setup.conf.
+profile_session() {
+    case ${1:-} in
+        light|lightweight) echo xfce ;;
+        minimal)           echo tui ;;
+        mobile)            echo mobile ;;
+        *)                 echo plasma ;;
+    esac
+}
+if [ "${1:-}" = "--profile-session" ]; then
+    _p=${2:-}
+    if [ -z "$_p" ] && [ -r "$CONF" ]; then
+        _p=$(sed -n 's/^DESKTOP_PROFILE=//p' "$CONF" | head -1)
+    fi
+    profile_session "$_p"
+    exit 0
+fi
+
+# A session start writes a new log: the one before it stays as .log.old. A
+# desktop that restarts then cannot grow one file for ever, and the boot lines
+# this file writes (dmesg, disk, network) stay in a log of this boot.
+if [ -f "$LOG" ]; then
+    mv -f "$LOG" "$LOG.old" 2>/dev/null || true
+fi
+
+# read a key=value from the kernel command line
+cmdline() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | head -1; }
+
+# read a key=value from what flarium-setup wrote. No file, no answer: an image
+# whose setup was skipped starts the session as root, as it always did.
+conf() { [ -r "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -1; }
+
+# Plymouth owns the screen while it is up, so a line of text must not go to the
+# console until it has quit. Everything still goes to the log and the serial
+# port, which is where a boot is debugged.
+SPLASH=0
+CONSOLE=1
+if command -v plymouth >/dev/null 2>&1 && plymouth --ping >/dev/null 2>&1; then
+    SPLASH=1
+    plymouth update --status="Starting Flarium" >/dev/null 2>&1 || true
+fi
+
+say() {
+    echo "$*" >> "$LOG" 2>/dev/null
+    echo "$*" >/dev/ttyS0 2>/dev/null
+    [ "$CONSOLE" = 1 ] || return 0
+    [ "$SPLASH" = 1 ] || echo "$*" > /dev/tty1 2>/dev/null
+}
+
+# Normally already tmpfs from the initramfs; mounting again here would hide
+# whatever openrc's services have written into /run.
+grep -q ' /tmp tmpfs ' /proc/mounts  || mount -t tmpfs -o mode=1777 tmpfs /tmp     2>/dev/null
+grep -q ' /run tmpfs ' /proc/mounts  || mount -t tmpfs -o mode=755  tmpfs /run     2>/dev/null
+grep -q '/dev/shm tmpfs ' /proc/mounts || mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null
+
+mkdir -p /run/dbus /run/elogind /run/user/0 /var/log /tmp/.X11-unix /root/.config /root/.cache
+chmod 1777 /tmp/.X11-unix
+chmod 700 /run/user/0
+
+# Boot messages for the bug report. This is the first thing root runs after the
+# initramfs, so the kernel ring still holds the whole boot. Saved here, readable
+# by every user, because `flarium report` runs as the desktop user and the
+# kernel refuses dmesg to a user without CAP_SYSLOG. kernel.dmesg_restrict is
+# left as the kernel and Alpine set it: nothing is opened to everyone.
+if command -v dmesg >/dev/null 2>&1; then
+    if dmesg > /var/log/flarium-dmesg.log 2>/dev/null && [ -s /var/log/flarium-dmesg.log ]; then
+        chmod 0644 /var/log/flarium-dmesg.log
+    else
+        rm -f /var/log/flarium-dmesg.log
+    fi
+fi
+
+# How full the root filesystem is. The root is mounted by now; the numbers go
+# into the session log before anything else can fill it, and a nearly full disk
+# gets a plain warning with the real numbers. A full root breaks Plasma in ways
+# that look like a desktop bug, and this line is what says otherwise.
+if [ -x /usr/local/bin/flarium-spacecheck ]; then
+    /usr/local/bin/flarium-spacecheck / | while IFS= read -r line; do
+        say "$line"
+    done
+else
+    say "disk: /usr/local/bin/flarium-spacecheck is not installed, so the free space of / is not known"
+fi
+
+export HOME=/root
+# inittab starts this from the initramfs PID 1, whose PATH is /bin:/sbin; without
+# this the desktop inherits it and nothing installed in /usr/local/bin (aircake)
+# can be run by name.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export XDG_RUNTIME_DIR=/run/user/0
+export XDG_CONFIG_HOME=/root/.config
+export XDG_CACHE_HOME=/root/.cache
+export QT_QPA_PLATFORM=xcb
+
+# Safe mode from the GRUB menu: no desktop, a root shell on the console with
+# the things that explain a failed boot. Nothing is repaired automatically.
+if [ "$(cmdline flarium.safe)" = 1 ]; then
+    if [ "$SPLASH" = 1 ]; then
+        plymouth quit >/dev/null 2>&1 || pkill -x plymouthd 2>/dev/null || true
+        SPLASH=0
+    fi
+    CONSOLE=1
+    say ""
+    say "  FLARIUM SAFE MODE  --  no desktop, a root shell"
+    say "  --------------------------------------------"
+    say "  host:   $(cat /etc/hostname 2>/dev/null)"
+    say "  kernel: $(uname -r)"
+    say "  drm:    $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+    say "  mounts: $(awk '$2 == "/" { print $1 " " $3 }' /proc/mounts)"
+    say ""
+    say "  logs:   $LOG, /var/log/flarium-session.log"
+    say "  setup:  /etc/flarium/setup.conf   (delete it to see setup again)"
+    say "  repair: flarium-setup --force, then reboot"
+    say ""
+    exec sh -i
+fi
+
+# QEMU user networking. Only opt-in via flarium.emulated=1, so a real machine's
+# NIC is never touched.
+if [ "$(cmdline flarium.emulated)" = 1 ]; then
+    modprobe virtio_net 2>/dev/null || true
+    sleep 1
+fi
+if [ "$(cmdline flarium.emulated)" = 1 ] && [ -e /sys/class/net/eth0 ]; then
+    ip link set eth0 up 2>/dev/null
+    ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+    ip route add default via 10.0.2.2 2>/dev/null
+fi
+
+# Which way up the panel should be. Portrait unless the machine says otherwise:
+# flarium.orientation=landscape on the kernel command line, or FLARIUM_ORIENTATION
+# in the environment, e.g. from a real-hardware bootloader entry.
+ORIENT=$(cmdline flarium.orientation)
+[ -n "$ORIENT" ] || ORIENT="${FLARIUM_ORIENTATION:-portrait}"
+export FLARIUM_ORIENTATION="$ORIENT"
+
+SCREEN=$(cmdline flarium.screen)
+[ -n "$SCREEN" ] || { [ "$ORIENT" = landscape ] && SCREEN=1280x720 || SCREEN=720x1280; }
+H=${SCREEN#*x}
+W=${SCREEN%x*}
+
+exec >/dev/tty1 2>&1
+clear 2>/dev/null
+
+DESKTOP_PROFILE=$(conf DESKTOP_PROFILE)
+# GRUB profile entries pass flarium.profile= for this boot only; it does not
+# rewrite setup.conf, so the next plain boot returns to the chosen profile.
+_boot_profile=$(cmdline flarium.profile)
+case "$_boot_profile" in
+    full|light|minimal|mobile) DESKTOP_PROFILE=$_boot_profile ;;
+esac
+[ -n "$DESKTOP_PROFILE" ] || DESKTOP_PROFILE=full
+PROFILE_SESSION=$(profile_session "$DESKTOP_PROFILE")
+# BusyBox init has no service manager to apply /etc/hostname, so the installed
+# system's chosen name must be set here or the kernel keeps its default.
+HOST_NAME=$(head -1 /etc/hostname 2>/dev/null)
+if [ -n "$HOST_NAME" ]; then
+    if command -v hostname >/dev/null 2>&1 && [ "$(hostname 2>/dev/null)" != "$HOST_NAME" ]; then
+        hostname "$HOST_NAME" 2>/dev/null || true
+    fi
+    [ -z "$(hostname 2>/dev/null)" ] || HOST_NAME=$(hostname 2>/dev/null)
+else
+    HOST_NAME=$(hostname 2>/dev/null)
+fi
+say ""
+say "  FLARIUM  --  profile $DESKTOP_PROFILE ($PROFILE_SESSION), ${ORIENT} ${W}x${H}"
+say "  ------------------------------------------"
+say "  host:   ${HOST_NAME:-unknown}"
+say "  drm:    $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+say "  kernel: $(uname -r)"
+if [ -x /usr/local/bin/flarium-secureboot ]; then
+    /usr/local/bin/flarium-secureboot status 2>&1 | while IFS= read -r line; do say "$line"; done
+fi
+say "  screen: ${SCREEN} (${ORIENT})"
+
+pgrep -x dbus-daemon >/dev/null || dbus-daemon --system --fork 2>&1
+
+# elogind manages seats and logind sessions; it needs the unified cgroup
+# hierarchy mounted.
+if [ ! -e /sys/fs/cgroup/cgroup.controllers ]; then
+    mkdir -p /sys/fs/cgroup
+    mount -t cgroup2 none /sys/fs/cgroup >/dev/null 2>&1 || true
+fi
+if ! pgrep -x elogind >/dev/null; then
+    # /usr/libexec/elogind is a directory on Alpine; the binary lives inside it.
+    for p in /usr/libexec/elogind/elogind /usr/lib/elogind/elogind /lib/elogind/elogind; do
+        if [ -x "$p" ]; then
+            "$p" >/var/log/elogind.log 2>&1 &
+            break
+        fi
+    done
+    sleep 2
+fi
+say "  bus:    dbus=$(pgrep -x dbus-daemon | head -1) elogind=$(cat /run/elogind.pid 2>/dev/null)"
+
+# Xorg reaches input devices through /dev/input/event*, which only exist once
+# evdev is loaded. The initramfs does not load it, so without this the desktop
+# appears but no pointer or touch ever moves it.
+for m in evdev psmouse usbhid xhci_pci ehci_pci; do
+    modprobe "$m" 2>/dev/null || true
+done
+say "  input:  $(ls /dev/input 2>/dev/null | tr '\n' ' ')"
+
+# Sound hardware. The EmberKen tree carries snd-hda-intel and the HDA codec
+# modules; udev below loads the codec that matches the controller it finds.
+for m in snd-hda-intel snd-hda-codec-generic; do
+    modprobe "$m" 2>/dev/null || true
+done
+
+# The kernel makes /dev/input/event*, but Xorg finds a keyboard and a mouse
+# through libinput, and libinput reads the udev database. Nothing starts udev in
+# this image -- there is no service manager -- so until it runs the desktop
+# comes up and takes no key press at all. eudev is installed; start it here, as
+# root, and let it look at the devices that exist now.
+mkdir -p /run/udev
+if [ -x /sbin/udevd ] && ! pgrep -x udevd >/dev/null 2>&1; then
+    /sbin/udevd --daemon 2>/dev/null || true
+    udevadm trigger --action=add --type=subsystems >/dev/null 2>&1 || true
+    udevadm trigger --action=add --type=devices >/dev/null 2>&1 || true
+    udevadm settle --timeout=15 >/dev/null 2>&1 || true
+fi
+say "  udev:   udevd=$(pgrep -x udevd | head -1) data=$([ -d /run/udev/data ] && echo present || echo missing)"
+
+# The wired network: a cable, a DHCP lease, an address, a route and the DNS
+# servers that came with it. Run here, after udev has loaded the NIC drivers and
+# before the desktop, so the machine is on the network while Plasma starts. The
+# wait is a few seconds at most, and nothing here can stop the desktop: an
+# interface with no cable, a machine with no wired interface and a machine with
+# no DHCP server each get one plain line in the log.
+# flarium.emulated=1 keeps the QEMU address from the kernel command line above;
+# the DHCP step would otherwise replace it.
+if [ "$(cmdline flarium.emulated)" = 1 ]; then
+    say "  net:    the address for flarium.emulated=1 is set from the kernel command line, so no DHCP lease was asked for"
+elif [ -x /usr/local/bin/flarium-network ]; then
+    # NetworkManager owns ethernet+wifi when present (plasma-nm talks to
+    # it); udhcpc wired DHCP is only the fallback when NM is absent, so
+    # the two never fight over a lease.
+    /usr/local/bin/flarium-network daemon | while IFS= read -r line; do
+        say "  $line"
+    done
+    if ! pgrep -x NetworkManager >/dev/null 2>&1; then
+        /usr/local/bin/flarium-network up | while IFS= read -r line; do
+            say "  $line"
+        done
+    fi
+else
+    say "  net:    /usr/local/bin/flarium-network is not installed, so no address was asked for"
+fi
+
+# The clock, from the network that is now up. A machine with a dead CMOS
+# battery boots with a time that can be years wrong, and every file date and
+# log line carries it. One short attempt against one NTP server, then carry on:
+# no network or no answer gets one plain line and the desktop still starts. The
+# hardware clock is written only when the change is large, inside the helper.
+# flarium.emulated=1 keeps the QEMU path as it was: no query is sent there.
+if [ "$(cmdline flarium.emulated)" = 1 ]; then
+    say "  clock:  flarium.emulated=1, so the time was not set from the network"
+elif [ -x /usr/local/bin/flarium-clock ]; then
+    /usr/local/bin/flarium-clock set | while IFS= read -r line; do
+        say "  $line"
+    done
+    # Written after the step above, so the boot shows the corrected time in a
+    # later line: this is the time the desktop starts at.
+    say "  clock:  $(date -u '+%Y-%m-%d %H:%M:%S UTC'), the time the desktop starts at"
+else
+    say "  clock:  /usr/local/bin/flarium-clock is not installed, so the time was not set from the network"
+fi
+
+# Updates: there is no cron, OpenRC or systemd, so the session starts the
+# root-side check itself. It runs now and then periodically and leaves
+# /run/flarium/update-notify.state for the desktop user's watcher to read.
+# The network is up and the clock is set by now; a failed or offline check
+# writes STATUS=error and the desktop stays quiet.
+if [ -x /usr/local/bin/flarium-update-notify ]; then
+    mkdir -p /run/flarium
+    chmod 0755 /run/flarium
+    /usr/local/bin/flarium-update-notify daemon >>/var/log/flarium-update-notify.log 2>&1 &
+    say "  update: background update check started (result /run/flarium/update-notify.state)"
+else
+    say "  update: /usr/local/bin/flarium-update-notify is not installed, so updates are not checked"
+fi
+
+# The serial port belongs to root alone at boot. The first-boot user is in the
+# dialout group, which is the group a serial port is for, as on other desktops:
+# with it a person at the desk can use a null-modem cable or a BMC, and the
+# smoke run can read the desktop's answer on the port. Writing the port is not
+# a privilege -- it is a byte stream out of the machine.
+if [ -e /dev/ttyS0 ]; then
+    chgrp dialout /dev/ttyS0 2>/dev/null || true
+    chmod 0660 /dev/ttyS0 2>/dev/null || true
+fi
+
+# Plymouth holds the framebuffer until it is told to quit, and Xorg cannot take
+# the DRM device over while it does. Tell it the desktop is next, then let go of
+# the screen: the console is free for the session from here on.
+if [ "$SPLASH" = 1 ]; then
+    plymouth update --status="Starting Flarium" >/dev/null 2>&1 || true
+    if plymouth quit >/dev/null 2>&1; then
+        say "  splash: plymouth released the screen"
+    else
+        say "  splash: plymouth did not quit; stopping it by pid"
+        pkill -x plymouthd 2>/dev/null || true
+    fi
+    SPLASH=0
+    # The splash has gone but Plasma has not painted yet: keep the console
+    # blank until then, so no text appears between the two screens. A failed
+    # session puts the console back, below.
+    CONSOLE=0
+    clear 2>/dev/null
+fi
+
+# Which user owns the desktop. flarium-setup/flarium-install write USERNAME
+# into the setup record. When the record has no valid user (an image that
+# skipped setup, or a bad record), the first local non-root account owns the
+# desktop; root is the session user only when no user account exists.
+DESKTOP_USER=$(conf USERNAME)
+if [ -z "$DESKTOP_USER" ] || [ "$DESKTOP_USER" = root ] || ! id "$DESKTOP_USER" >/dev/null 2>&1; then
+    DESKTOP_USER=$(awk -F: '$3 >= 1000 && $3 < 65534 { print $1; exit }' /etc/passwd)
+fi
+[ -n "$DESKTOP_USER" ] || DESKTOP_USER=root
+DESKTOP_UID=$(id -u "$DESKTOP_USER" 2>/dev/null || echo 0)
+DESKTOP_HOME=$(awk -F: -v u="$DESKTOP_USER" '$1 == u { print $6 }' /etc/passwd)
+[ -n "$DESKTOP_HOME" ] || DESKTOP_HOME=/root
+if [ "$DESKTOP_UID" != 0 ]; then
+    mkdir -p "/run/user/$DESKTOP_UID"
+    chown "$DESKTOP_UID:$DESKTOP_UID" "/run/user/$DESKTOP_UID" 2>/dev/null || true
+    chmod 700 "/run/user/$DESKTOP_UID"
+fi
+say "  user:   $DESKTOP_USER (uid $DESKTOP_UID), $DESKTOP_HOME"
+if [ "$DESKTOP_UID" != 0 ]; then
+    LOGIN_ID=$(su -l "$DESKTOP_USER" -c 'id -un' 2>/dev/null || true)
+else
+    LOGIN_ID=$(id -un 2>/dev/null || true)
+fi
+say "  login:  id -un: ${LOGIN_ID:-unknown}"
+
+# Audio: PipeWire, WirePlumber and its PulseAudio server run as the desktop
+# user. In a QEMU boot with a sound card, the same helper runs the guest audio
+# check that flarium smoke looks for: it lists the card, shows the server
+# running as the user, and plays short tones through the ALSA and PulseAudio
+# compatibility servers. Real hardware only starts the server; flarium-audio
+# check can be run by hand there.
+AUDIO_RUNTIME="/run/user/$DESKTOP_UID"
+if [ -x /usr/local/bin/flarium-audio ]; then
+    if [ "$DESKTOP_UID" != 0 ]; then
+        su -l "$DESKTOP_USER" -c "XDG_RUNTIME_DIR='$AUDIO_RUNTIME' /usr/local/bin/flarium-audio start" 2>&1 \
+            | while IFS= read -r line; do say "$line"; done
+    else
+        XDG_RUNTIME_DIR="$AUDIO_RUNTIME" /usr/local/bin/flarium-audio start 2>&1 \
+            | while IFS= read -r line; do say "$line"; done
+    fi
+    _dmi="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+    case "$_dmi" in
+        *QEMU*|*Q35*|*i440FX*)
+            if grep -q '^[[:space:]]*0[[:space:]]*\[' /proc/asound/cards 2>/dev/null; then
+                _audio_out=/tmp/flarium-audio-check.out
+                if [ "$DESKTOP_UID" != 0 ]; then
+                    su -l "$DESKTOP_USER" -c "XDG_RUNTIME_DIR='$AUDIO_RUNTIME' /usr/local/bin/flarium-audio check" > "$_audio_out" 2>&1
+                else
+                    XDG_RUNTIME_DIR="$AUDIO_RUNTIME" /usr/local/bin/flarium-audio check > "$_audio_out" 2>&1
+                fi
+                _audio_rc=$?
+                while IFS= read -r line; do say "$line"; done < "$_audio_out"
+                [ "$_audio_rc" -eq 0 ] || say "  audio:  check exited $_audio_rc"
+                rm -f "$_audio_out"
+            else
+                say "  audio:  no sound card present; playback check skipped"
+            fi
+            ;;
+    esac
+else
+    say "  audio:  /usr/local/bin/flarium-audio is not installed"
+fi
+
+say "  profile: $DESKTOP_PROFILE -> $PROFILE_SESSION session"
+
+# Minimal is text only: no X server, no compositor. Plymouth must release
+# the console first, then the TUI runs as the setup user on tty1. When it
+# exits, inittab respawns flarium-setup, which execs this session again.
+if [ "$PROFILE_SESSION" = tui ]; then
+    if [ "$SPLASH" = 1 ]; then
+        plymouth quit >/dev/null 2>&1 || pkill -x plymouthd 2>/dev/null || true
+        SPLASH=0
+    fi
+    CONSOLE=1
+    clear 2>/dev/null
+    if [ -x /usr/local/bin/flarium-tui ]; then
+        say "  session: minimal TUI desktop (flarium-tui), no X"
+        if [ "$DESKTOP_UID" != 0 ]; then
+            exec su -l "$DESKTOP_USER" -c 'exec /usr/local/bin/flarium-tui'
+        else
+            exec /usr/local/bin/flarium-tui
+        fi
+    fi
+    say "  profile: flarium-tui is not installed; falling back to Plasma"
+    PROFILE_SESSION=plasma
+fi
+
+# Mobile is Plasma Mobile on Wayland (kwin_wayland + mobileshell via
+# startplasmamobile): it needs a real DRM device. Without one (QEMU/Xvfb
+# preview) or without the package, fall back to Plasma with a log line.
+if [ "$PROFILE_SESSION" = mobile ]; then
+    if [ -x /usr/local/bin/flarium-mobile ] && command -v startplasmamobile >/dev/null 2>&1 \
+            && [ -e /dev/dri/card0 ]; then
+        if [ "$SPLASH" = 1 ]; then
+            plymouth quit >/dev/null 2>&1 || pkill -x plymouthd 2>/dev/null || true
+            SPLASH=0
+        fi
+        say "  session: mobile profile, Plasma Mobile (Wayland)"
+        MOBILE_BODY=/usr/local/bin/flarium-mobile
+        [ -x /usr/local/bin/flarium-mobile-run ] && MOBILE_BODY=/usr/local/bin/flarium-mobile-run
+
+        # cage takes the DRM output through seatd; KWin then runs nested as a
+        # Wayland client of cage instead of opening the DRM device itself.
+        if command -v seatd >/dev/null 2>&1 && [ ! -S /run/seatd.sock ]; then
+            seatd -g wheel >/var/log/seatd.log 2>&1 &
+            _n=0
+            while [ ! -S /run/seatd.sock ] && [ "$_n" -lt 50 ]; do
+                sleep 0.2
+                _n=$((_n + 1))
+            done
+        fi
+        if [ -S /run/seatd.sock ]; then
+            _libseat=seatd
+        else
+            _libseat=builtin
+        fi
+        if [ "$DESKTOP_UID" != 0 ]; then
+            mkdir -p "/run/user/$DESKTOP_UID"
+            chown "$DESKTOP_UID:$DESKTOP_UID" "/run/user/$DESKTOP_UID" 2>/dev/null || true
+            chmod 700 "/run/user/$DESKTOP_UID"
+            ( su -l "$DESKTOP_USER" -c "export LIBSEAT_BACKEND=$_libseat WLR_RENDERER=pixman; exec $MOBILE_BODY" ) 2>&1 \
+                | tee -a "$LOG" /dev/ttyS0
+        else
+            ( LIBSEAT_BACKEND=$_libseat WLR_RENDERER=pixman "$MOBILE_BODY" ) 2>&1 \
+                | tee -a "$LOG" /dev/ttyS0
+        fi
+        CONSOLE=1
+        say ""
+        say "  Desktop exited, restarting in 10s"
+        sleep 10
+        exit 0
+    fi
+    say "  profile: Plasma Mobile unavailable (package or DRM device missing); falling back to Plasma"
+    PROFILE_SESSION=plasma
+fi
+
+# X stays root: Xorg opens the DRM device and the VT, which needs root. The
+# desktop programs (kwin, plasmashell) run as the setup user, so the files it
+# writes are that user's. -ac lets that user's processes connect to the local
+# socket; the server is started with -nolisten tcp, so it is not reachable from
+# the network. The server is started here, not through xinit: that keeps the
+# server command and the session command separate and says in the log which of
+# the two failed.
+AC=""
+[ "$DESKTOP_UID" != 0 ] && AC="-ac"
+
+SESSION=${FLARIUM_SESSION:-x11}
+SERVER_CMD=""
+if [ "$SESSION" = "wayland" ] && [ "$PROFILE_SESSION" = plasma ]; then
+    say "  session: wayland"
+    if [ "$DESKTOP_UID" != 0 ]; then
+        ( su -l "$DESKTOP_USER" -c 'dbus-run-session -- startplasma-wayland' ) 2>&1 \
+            | tee -a "$LOG" /dev/ttyS0
+    else
+        ( dbus-run-session -- startplasma-wayland ) 2>&1 | tee -a "$LOG" /dev/ttyS0
+    fi
+elif [ -e /dev/dri/card0 ]; then
+    FLARIUM_SERVER=xorg
+    say "  session: x11 on Xorg (real DRM device), vt7"
+    export FLARIUM_SERVER
+    SERVER_CMD="/usr/bin/X :0 vt7 -nolisten tcp -keeptty"
+elif [ -x /usr/bin/Xvfb ]; then
+    # No DRM device: KWin cannot even open the framebuffer, so render into
+    # Xvfb's memory and serve that screen over VNC.
+    FLARIUM_SERVER=xvfb
+    say "  session: x11 on Xvfb (${W}x${H})"
+    export FLARIUM_SERVER
+    SERVER_CMD="/usr/bin/Xvfb :0 -screen 0 ${W}x${H}x24 -nolisten tcp"
+else
+    say "FATAL: no DRM device and no Xvfb; cannot start a desktop"
+fi
+
+if [ -n "$SERVER_CMD" ]; then
+    # The server's own log is collected while it starts and then added to the
+    # session log and the serial port: when the screen stays black, the reason
+    # is in these lines and nowhere else. Added, not copied over: the boot lines
+    # the session wrote before this stay in the log, where a bug report reads
+    # them.
+    # shellcheck disable=SC2086  # the command is a command line on purpose
+    $SERVER_CMD $AC > /tmp/flarium-x.log 2>&1 &
+    XPID=$!
+    say "  x:      $SERVER_CMD $AC (pid $XPID)"
+    n=0
+    while [ ! -S /tmp/.X11-unix/X0 ] && [ "$n" -lt 100 ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+    sleep 2
+    {
+        echo
+        echo "  x:      the X server's own log follows"
+        cat /tmp/flarium-x.log 2>/dev/null
+    } >> "$LOG" 2>/dev/null || true
+    cat /tmp/flarium-x.log > /dev/ttyS0 2>/dev/null || true
+    if [ ! -S /tmp/.X11-unix/X0 ]; then
+        say "FATAL: the X server did not create /tmp/.X11-unix/X0"
+    else
+        SESSION_BODY=/usr/local/bin/flarium-x11
+        if [ "$PROFILE_SESSION" = xfce ]; then
+            if [ -x /usr/local/bin/flarium-xfce ] && command -v xfce4-session >/dev/null 2>&1; then
+                SESSION_BODY=/usr/local/bin/flarium-xfce
+                say "  session: light profile, Xfce body"
+                # Report the two Xfce pieces that make a desktop: the window
+                # manager and the panel, from the guest's process table.
+                (
+                    _wm=0; _panel=0; _n=0
+                    while [ "$_n" -lt 90 ] && { [ "$_wm" -eq 0 ] || [ "$_panel" -eq 0 ]; }; do
+                        sleep 1
+                        if [ "$_wm" -eq 0 ] && pgrep -x xfwm4 >/dev/null 2>&1; then
+                            say "  session: xfwm4 is running"
+                            _wm=1
+                        fi
+                        if [ "$_panel" -eq 0 ] && pgrep -x xfce4-panel >/dev/null 2>&1; then
+                            say "  session: xfce4-panel is running"
+                            _panel=1
+                        fi
+                        _n=$((_n + 1))
+                    done
+                ) &
+            else
+                say "  profile: Xfce is not installed; falling back to Plasma"
+            fi
+        fi
+        if [ "$DESKTOP_UID" != 0 ]; then
+            # DISPLAY is set inside the target user's shell: su -l starts a
+            # clean environment, so it cannot be exported from here.
+            ( su -l "$DESKTOP_USER" -c "DISPLAY=:0 exec $SESSION_BODY" ) 2>&1 \
+                | tee -a "$LOG" /dev/ttyS0
+        else
+            ( DISPLAY=:0 exec "$SESSION_BODY" ) 2>&1 \
+                | tee -a "$LOG" /dev/ttyS0
+        fi
+        kill "$XPID" 2>/dev/null || true
+    fi
+fi
+
+CONSOLE=1
+say ""
+say "  Desktop exited, restarting in 10s"
+sleep 10

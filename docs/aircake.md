@@ -1,0 +1,208 @@
+# aircake: packages, metadata, sources
+
+`aircake` is FlairiumOS's package manager. Packages come from a public
+repository — by default the Bitbucket repo `openfiddles/flairium-packages` —
+with one folder per package under `packages/` and an `index.json` at the root
+listing them all. OpenFiddles' promise is open and free: the code, including
+every package, stays public, so no token is needed to install.
+
+```sh
+aircake update                 # refresh the index cache (24h TTL)
+aircake list                   # every package in enabled sources
+aircake search hello           # filter
+aircake info hello             # metadata + installed state
+aircake install hello          # dependencies resolved and installed first
+aircake installed              # what is on this system
+aircake upgrade                # newer versions from enabled sources
+aircake verify                 # re-hash installed files
+aircake remove hello           # refused while something requires it
+aircake outdated               # installed vs index versions
+aircake autoremove [--dry-run] # orphaned dependencies
+aircake completion bash|zsh|fish
+```
+
+The merged index is cached at `/var/lib/aircake/index-cache.json` for 24
+hours; `--refresh` ignores the cache, and offline a stale cache is used with
+a warning. `-y/--yes` is accepted on install/remove/upgrade/autoremove.
+Unknown package names suggest close matches. Running `aircake` with no
+arguments prints a summary instead of an error.
+
+## Package metadata: `package.json` (format 2)
+
+```json
+{
+  "format": 2,
+  "name": "hello",
+  "version": "1.0.0",
+  "release": 1,
+  "arch": ["any"],
+  "license": "MIT",
+  "maintainer": "OpenFiddles",
+  "homepage": "https://github.com/OpenFiddles",
+  "description": "Hello World — a friendly test app for FlairiumOS",
+  "icon": "hello.svg",
+  "requires": { "libfoo": ">=1.2,<2" },
+  "conflicts": [],
+  "provides": []
+}
+```
+
+- `name`: lowercase letters, digits, `.`, `_`, `+`, `-`; must match the folder.
+- `version` + `release`: `release` bumps for a rebuild of the same version.
+- `arch`: machine names (`x86_64`, `aarch64`, …) or `["any"]`.
+- `requires`: name → version range (`>=`, `<=`, `>`, `<`, `==`, `!=`, comma
+  clauses). A legacy list of names is still accepted and means "any version".
+- `conflicts` / `provides`: names this package cannot coexist with, and
+  virtual names it satisfies for other packages' `requires`.
+
+## Payload layout
+
+A package ships a `files/` tree that mirrors its install root
+(`/usr/local`):
+
+```
+packages/hello/
+  package.json
+  files/
+    bin/hello                                  -> /usr/local/bin/hello
+    share/applications/hello.desktop           -> /usr/local/share/applications/
+    share/icons/hicolor/scalable/apps/hello.svg
+```
+
+aircake places the files itself and records ownership of every one of them in
+`/var/lib/aircake/db.json` (path, SHA-256, mode, owning package, whether it
+was installed explicitly or as a dependency). Two packages can never own the
+same file, remove deletes only owned files, and upgrade deletes files the new
+version no longer ships.
+
+**aircake never runs package code.** The old `aircake.sh` install script is
+gone: a package that ships only a script is refused with an error telling the
+maintainer to ship a `files/` tree. The legacy layout still installs — a
+binary named like the package, `*.desktop` launchers (their `Exec=` is
+rewritten to the installed binary) and an icon at the package root — so the
+original `hello` keeps working while it migrates:
+
+```
+packages/hello/            becomes   packages/hello/
+  package.json                         package.json   (format 2 fields added)
+  aircake.sh          (deleted)        files/bin/hello
+  hello                                files/share/applications/hello.desktop
+  hello.desktop                        files/share/icons/hicolor/scalable/apps/hello.svg
+  hello.svg
+```
+
+## Unpacking and trust
+
+Install is staged and verified before anything touches the system:
+
+1. The index entry names a source repository and ref; aircake resolves the
+   ref to a pinned commit and downloads that commit's archive.
+2. The archive is extracted into a staging directory. Absolute paths, `..`
+   components, symlinks, hardlinks, devices and fifos are rejected, and the
+   package is capped at 512 MiB / 10000 files.
+3. If the index entry carries `sha256` — a tree hash over the package folder
+   (sorted relative path + NUL + file bytes), computed by `aircake index` —
+   the extracted tree must match it before any file is placed.
+4. Dependencies are resolved in order (cycles, conflicts, version ranges and
+   architecture are checked), file ownership is checked against the database,
+   then files are placed with a journal so a failure rolls back cleanly.
+
+The trust model today: a public repository anyone can audit, a pinned commit,
+and a hash in the index. A signed index (minisign) is the planned next step;
+until then, whoever can push to a source repository controls its packages —
+which is exactly why extra sources are off by default (below).
+
+## External .airp artifacts (`url` entries)
+
+Like apt/apk/pacman, the index does not have to hold the packages. An
+index entry may point at a hosted `.airp` file instead of a folder in
+the index repo:
+
+```json
+"plasma-desktop": {
+  "format": 2, "name": "plasma-desktop", "version": "6.3.6",
+  "arch": ["x86_64"], "license": "GPL-2.0", "requires": {},
+  "url": "https://github.com/OpenFiddles/flairium-packages/releases/download/plasma-desktop-6.3.6/plasma-desktop-6.3.6.airp",
+  "sha256": "<sha256 of the .airp file itself>",
+  "size": 12345678
+}
+```
+
+Rules:
+
+- `url` must be `https://…/*.airp` (plain http only for localhost
+  mirrors). `sha256` is **required** and is the hash of the `.airp`
+  *file* — for folder entries `sha256` stays the tree hash. `size`
+  (bytes) is optional and checked when present.
+- `aircake install <name>` downloads the file, verifies size + file
+  hash **before unpacking**, then runs the exact same safe-unpack,
+  payload-hash and ownership path as a local `.airp`. A mismatch is
+  refused and nothing is placed.
+- The index is the trust anchor, the host is just a bucket. That is the
+  hosting split: **Bitbucket holds only the small index** (free tier is
+  1 GB total — big converted packages like Plasma would cap it), while
+  big `.airp` files live on **GitHub Releases** (2 GiB/file, no total
+  cap) or any https mirror. Converted packages (apk2airp) follow this:
+  publish the `.airp` to a Release, add a stub
+  `packages/<name>/package.json` with `url`/`sha256`/`size` to the
+  index repo, rebuild the index — the package bytes never enter
+  Bitbucket.
+
+## Sources and mirrors
+
+The **main mirror** is `index=` in `/etc/aircake.conf` (shipped from
+`packages.conf`), defaulting to `bitbucket:openfiddles/flairium-packages@main`.
+Change it with:
+
+```sh
+aircake change github:openfiddles/flairium-packages@main
+aircake change https://example.org/flairium/index.json
+```
+
+**Extra sources** are other mirrors or third-party repositories. They are
+**disabled by default**: adding one changes nothing until it is enabled, and
+enabling prints a trust warning.
+
+```sh
+aircake source add https://example.org/index.json --name example
+aircake source list
+aircake source enable example     # now its packages appear in list/search
+aircake source disable example
+aircake source remove example
+```
+
+A source spec is a forge spec (`bitbucket:owner/repo@ref`,
+`github:owner/repo@ref`, `gitlab:owner/repo@ref`) or a plain
+`https://.../index.json` URL; for a URL index, each package's `source` field
+says where its archive is fetched from. Enabled sources merge into one index:
+the main mirror wins name clashes, and every installed package remembers which
+source it came from, so upgrades do not silently switch sources.
+
+Tokens are optional and only for private mirrors: aircake reads
+`AIRCAKE_BITBUCKET_TOKEN` (Atlassian API token, `read:repository:bitbucket`
+scope, optionally with `AIRCAKE_BITBUCKET_USER` for basic auth) and
+`AIRCAKE_TOKEN` for GitHub/GitLab from the environment only. Tokens are never
+written to disk, the repository, or a log.
+
+## Building the index
+
+In a checkout of the packages repository:
+
+```sh
+aircake index --root .    # writes index.json (format 2, with tree hashes)
+```
+
+A `packages/<name>/package.json` stub carrying `url` + `sha256`
+(+ `size`) emits an external-artifact entry (above) instead of a
+`source`/`path` folder entry. `airp push` rebuilds the index the same
+way.
+
+## Testing
+
+`AIRCAKE_ROOT` prefixes every system path (`/var/lib/aircake`, `/usr/local`,
+`/etc/aircake…`), so the test suite runs unprivileged with fixture packages
+and no network:
+
+```sh
+python3 scripts/test-aircake.py
+```

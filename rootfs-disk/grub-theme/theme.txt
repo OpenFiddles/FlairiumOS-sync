@@ -1,0 +1,83 @@
+# Flybuc boot menu (FlairiumOS bootloader, based on GNU GRUB).
+# GRUB gfxmenu reads this file with the theme directory
+# as its working directory, so every name below is a file in that directory.
+#
+# The background is a render of the Flarium wallpaper, made by
+# scripts/boot-theme.py from the same SVG the desktop uses. Text is drawn in
+# the console font GRUB already loaded (unicode.pf2), so the repository ships
+# no font of its own and the theme adds no new package.
+#
+# Nothing here is a picture of a menu: the entries are the real entries from
+# /boot/grub/grub.cfg, drawn over this background.
+desktop-image: "background.png"
+# crop, not the default stretch: the firmware mode is often 4:3 (800x600) and a
+# stretched 16:9 wallpaper turns the ember disc into an oval.
+desktop-image-scale-method: "crop"
+title-text: "Flybuc  -  FlairiumOS Ember"
+title-color: "#a9ddf5"
+# OpenFiddles design (Alyshia, 2026-12-12): baby sky blue (#a9ddf5)
+# balanced with fiery orange (#f2762e, softened, accent only) on deep-sky
+# ink (#0f2b3d). Clean flat shapes, no liquid glass/translucency/gradients.
+# Selection is a baby-sky bar with ink text (10.0:1 contrast); the orange
+# never carries text. Icons are flat solid tiles.
+
+# The list sits over the dark band of the wallpaper; the ember disc stays
+# behind the title area, so the text is always readable.
+# FlairiumOS cursive wordmark (assets/logo/), centred over the title.
+# Menu icons are the EmberKen gem-E flame.
++ image {
+    left = 50%-360
+    top = 6%
+    width = 720
+    height = 129
+    file = "logo.png"
+}
+
++ boot_menu {
+    left = 12%
+    top = 52%
+    width = 76%
+    height = 30%
+    item_height = 36
+    item_padding = 6
+    item_spacing = 4
+    item_color = "#eaf6fc"
+    selected_item_color = "#0f2b3d"
+    selected_item_pixmap_style = "select_*.png"
+    icon_width = 32
+    icon_height = 32
+    item_icon_space = 10
+}
+
+# Timeout progress: fiery-orange bar (accent only), GRUB fills it as the countdown runs.
++ progress_bar {
+    id = "__timeout__"
+    left = 12%
+    top = 84%
+    width = 76%
+    height = 6
+    fg_color = "#f2762e"
+    bg_color = "#173a56"
+    border_color = "#173a56"
+    bar_style = "progress_*.png"
+    highlight_style = "progress_*.png"
+}
+
+# One line of help. GRUB draws it in the same font, small and quiet.
++ label {
+    text = "Flybuc - Up/Down choose - Enter boot - e edit - c console"
+    left = 12%
+    top = 88%
+    align = "left"
+    color = "#b9d2e0"
+}
+
+# Honest credit, always on screen: Flybuc is our name/theme/config layer
+# over GNU GRUB (GPLv3). See docs/bootloader.md.
++ label {
+    text = "Flybuc bootloader - based on GNU GRUB (GPLv3)"
+    left = 12%
+    top = 92%
+    align = "left"
+    color = "#b9d2e0"
+}
